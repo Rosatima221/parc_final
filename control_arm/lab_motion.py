@@ -26,8 +26,7 @@ JOINT_LIMITS = {
 # Play page. One stage at a time, in the order checked against the SO-101 model from rest poses with the elbow
 # folded past 88 degrees: lift the wrist away from the shoulder, unfold the elbow, raise the shoulder, then swing the
 # base, roll the wrist and open the gripper. Unfolding the elbow first swung the gripper into the upper arm.
-START_POSE = {'shoulder_pan': 0, 'shoulder_lift': -15, 'elbow_flex': 20,
-              'wrist_flex': -15, 'wrist_roll': 0, 'gripper': 30}
+START_POSE = {name: 0 for name in JOINT_LIMITS}  # Play page's Zero Pose, explicitly requested by staff.
 START_STAGES = (('wrist_flex',), ('elbow_flex',), ('shoulder_lift',), ('shoulder_pan', 'wrist_roll', 'gripper'))
 FOLDED_REST = {'shoulder_lift': (-125, -80), 'elbow_flex': (88, 115), 'wrist_flex': (40, 100)}  # degrees
 ON_TARGET = 4  # degrees from a start angle that count as that stage being done
@@ -104,6 +103,7 @@ class LabMotion:
         self.connect_robot = None           # () -> (ok, message), set by the controller
         self.abort = threading.Event()
         self.starting = False
+        self.motors_enabled = False
         self.start_state = {'running': False, 'done': False, 'step': 0, 'steps': 0}
 
     def permitted(self):
@@ -147,6 +147,55 @@ class LabMotion:
             raise SessionError('Connect the robot on the original Play page first', 409)
         return robot
 
+    def enable_motors(self):
+        """Explicit staff action: preload measured hold targets, then enable torque."""
+        if self.armed or self.starting or self.busy():
+            raise SessionError('Stop the current motion before enabling motors')
+        if not self.camera_ready():
+            raise SessionError('Watch the camera before enabling motors')
+        robot = self.connected()
+        with robot._lock:
+            ids = self.joint_ids()
+            if len(ids) != 6 or len(set(ids.values())) != 6:
+                raise SessionError('Six distinct servo IDs are required')
+            measured = {}
+            for name, sid in ids.items():
+                mode = self.checked(robot.servo.read1ByteTxRx(sid, 33), name)
+                moving = self.checked(robot.servo.ReadMoving(sid), name)
+                lo = self.checked(robot.servo.read2ByteTxRx(sid, 9), name, True)
+                hi = self.checked(robot.servo.read2ByteTxRx(sid, 11), name, True)
+                pos = self.checked(robot.servo.ReadPos(sid), name, True)
+                if mode != 0 or moving != 0 or lo >= hi or not lo <= pos <= hi:
+                    raise SessionError('A stationary joint in position mode within hardware limits is required: ' + name)
+                measured[name] = pos
+            if self.zone is None:
+                raise SessionError('The safe zone is not installed; motor activation is unavailable', 503)
+            # Enabling torque only holds measured positions; it does not run a
+            # trajectory. Pose/path checks belong to start_pose and arm, rather
+            # than forcing staff to reposition an unpowered arm by hand.
+            self.managed = True
+            self.motors_enabled = False
+            try:
+                with self.permission():
+                    # Replace old servo targets before restoring torque. Do not
+                    # home the arm or reuse a stale target from a prior session.
+                    for name, sid in ids.items():
+                        if robot.servo.WritePosEx(sid, measured[name], 100, 10) != (0, 0):
+                            raise SessionError('Cannot set measured hold target: ' + name, 503)
+                    for name, sid in ids.items():
+                        if robot.servo.write1ByteTxRx(sid, 40, 1) != (0, 0):
+                            raise SessionError('Cannot enable motor torque: ' + name, 503)
+                    for name, sid in ids.items():
+                        if self.checked(robot.servo.read1ByteTxRx(sid, 40), name) != 1:
+                            raise SessionError('Torque remains disabled: ' + name, 503)
+                self.positions = dict(measured)
+                self.targets = dict(measured)
+                self.motors_enabled = True
+                self.fault = None
+            except Exception as error:
+                self.fault = 'Motor activation failed; some joints may be powered. Use the servo power switch and check the arm. ' + str(error)
+                raise SessionError(self.fault, 503) from error
+
     def arm(self):
         if self.armed:
             raise SessionError('Controls are already armed; end this session before changing the motion window')
@@ -170,6 +219,10 @@ class LabMotion:
                 hi = self.checked(servo.read2ByteTxRx(sid, 11), name, True)
                 pos = self.checked(servo.ReadPos(sid), name, True)
                 if mode != 0 or torque != 1 or moving != 0:
+                    if torque != 1:
+                        self.motors_enabled = False
+                    if mode == 0 and moving == 0 and torque == 0:
+                        raise SessionError(f'{name}: motor torque is disabled. Use Enable motor torque in the admin preparation steps first.')
                     raise SessionError(f'{name}: position mode and powered, stationary servos are required (mode={mode}, torque={torque}, moving={moving})')
                 if lo >= hi or not lo <= pos <= hi:
                     raise SessionError(f'{name}: hardware limits do not contain the current position (min={lo}, max={hi}, position={pos})')
@@ -193,6 +246,7 @@ class LabMotion:
         self.bounds, self.positions = bounds, positions
         self.targets = dict(positions)
         self.armed = self.managed = True
+        self.motors_enabled = True
         self.fault = None
         self.last_move = float('-inf')
 
@@ -298,6 +352,7 @@ class LabMotion:
         ok, message = self.connect_robot()
         if not ok:
             raise SessionError('Could not connect to the arm: ' + str(message), 503)
+        self.motors_enabled = False
 
     def read_positions(self, robot):
         with robot._lock:
@@ -307,6 +362,19 @@ class LabMotion:
     def plan_start(self, measured):
         """Waypoints (raw positions) from the measured pose to START_POSE, stage by stage. Raises if one is unsafe."""
         current = dict(measured)
+        initial_pose = {name: self.degrees(raw) for name, raw in measured.items()}
+        inside = all(low <= initial_pose[name] <= high for name, (low, high) in JOINT_LIMITS.items())
+        known_folded_route = on_start_route(initial_pose) and (
+            initial_pose['shoulder_lift'] < JOINT_LIMITS['shoulder_lift'][0] or
+            initial_pose['elbow_flex'] > JOINT_LIMITS['elbow_flex'][1] or
+            initial_pose['wrist_flex'] > JOINT_LIMITS['wrist_flex'][1])
+        folded_low, folded_high = FOLDED_REST['shoulder_lift']
+        if (not inside and not known_folded_route and
+                folded_low <= initial_pose['shoulder_lift'] <= folded_high and
+                initial_pose['elbow_flex'] < FOLDED_REST['elbow_flex'][0]):
+            # Shape checks do not model gripper/upper-arm self-collision here.
+            angles = ', '.join(f'{name}={value:.1f}°' for name, value in initial_pose.items())
+            raise SessionError('Cannot prepare Zero Pose with this folded shoulder/elbow combination: the gripper may hit the upper arm. Measured: ' + angles, 400)
         plan = []
         for stage in START_STAGES:
             goal = {name: round(2048 + START_POSE[name] * UNITS_PER_DEGREE) for name in stage}
@@ -318,6 +386,25 @@ class LabMotion:
         # By the last stage the arm is raised and clear, so the table, base, height and reach rules apply to it.
         pose = dict(measured)
         for waypoint in plan:
+            if inside:
+                reason = self.zone.check_move(
+                    {name: self.degrees(raw) for name, raw in pose.items()},
+                    {name: self.degrees(raw) for name, raw in waypoint.items()})
+                if reason:
+                    raise SessionError('The path to Zero Pose is not safe. ' + reason, 400)
+            elif not known_folded_route:
+                # Returning into the approved range is allowed only after checking
+                # the measured path. Normal learner moves still enforce all ranges.
+                before = {name: self.degrees(raw) for name, raw in pose.items()}
+                after = {name: self.degrees(raw) for name, raw in waypoint.items()}
+                span = max(abs(after[name] - before[name]) for name in waypoint)
+                for index in range(math.ceil(span) + 1):
+                    fraction = index / max(1, math.ceil(span))
+                    sample = dict(before, **{name: before[name] + (after[name] - before[name]) * fraction for name in waypoint})
+                    reason = self.zone.check_shape(self.zone.to_model(sample))
+                    if reason:
+                        angles = ', '.join(f'{name}={value:.1f}°' for name, value in initial_pose.items())
+                        raise SessionError('Cannot move from the measured pose to Zero Pose: ' + reason + ' Measured: ' + angles, 400)
             pose.update(waypoint)
             if set(waypoint) == set(START_STAGES[3]):
                 reason = self.zone.check_shape(self.zone.to_model({name: self.degrees(raw) for name, raw in pose.items()}))
@@ -334,14 +421,20 @@ class LabMotion:
             raise SessionError('The safe zone is not installed, so remote controls stay locked', 503)
         robot = self.connected()
         measured = self.read_positions(robot)
-        pose = {name: self.degrees(raw) for name, raw in measured.items()}
-        inside = all(low <= pose[name] <= high for name, (low, high) in JOINT_LIMITS.items())
-        if inside and self.zone.check_pose(pose) is None:
-            raise SessionError('The arm is already inside the approved ranges. Arm the controls.')
-        if not on_start_route(pose):
-            raise SessionError('Start from the folded rest pose, or move the arm into the approved ranges with local Play. '
-                               'This move is only checked from the rest pose and along its own route.')
+        self.positions = dict(measured)
+        if all(abs(measured[name] - 2048) <= 1 for name in START_POSE):
+            raise SessionError('The arm is already inside Zero Pose. Arm the controls.')
         plan = self.plan_start(measured)
+        with robot._lock:
+            for name, sid in self.joint_ids().items():
+                if (self.checked(robot.servo.read1ByteTxRx(sid, 33), name) != 0 or
+                        self.checked(robot.servo.read1ByteTxRx(sid, 40), name) != 1 or
+                        self.checked(robot.servo.ReadMoving(sid), name) != 0):
+                    raise SessionError('Enable motors and wait for a stationary arm before Zero Pose: ' + name)
+                lo = self.checked(robot.servo.read2ByteTxRx(sid, 9), name, True)
+                hi = self.checked(robot.servo.read2ByteTxRx(sid, 11), name, True)
+                if lo >= hi or not lo <= measured[name] <= hi or any(name in point and not lo <= point[name] <= hi for point in plan):
+                    raise SessionError('Zero Pose path exceeds servo hardware limits: ' + name)
         self.fault = None
         self.managed = True
         self.starting = True
@@ -426,7 +519,7 @@ class LabMotion:
 
     def status(self):
         robot = self.robot()
-        return {'armed': self.armed, 'managed': self.managed, 'fault': self.fault,
+        return {'armed': self.armed, 'managed': self.managed, 'fault': self.fault, 'motorsEnabled': self.motors_enabled,
                 'armConnected': bool(robot and robot.connected and robot.servo),
                 'start': dict(self.start_state), 'startPoseDegrees': dict(START_POSE),
                 'joints': list(self.bounds), 'stepDegrees': 1,

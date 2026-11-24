@@ -120,24 +120,33 @@ class LabSessions:
                     raise
                 except Exception as error:
                     raise SessionError('Cannot read servo configuration; check the robot connection', 503) from error
-            elif action in ('connect', 'start'):
+            elif action in ('connect', 'start', 'enable_motors'):
                 if actor.get('role') != 'admin':
                     raise SessionError('Administrator required', 403)
                 if not self.motion:
                     raise SessionError('Movement unavailable', 423)
-                if action == 'start' and (not data or data.get('workspaceClear') is not True):
+                if action in ('start', 'enable_motors') and (not data or data.get('workspaceClear') is not True):
                     raise SessionError('Confirm the workspace is clear and supervised', 400)
                 try:
-                    self.motion.connect() if action == 'connect' else self.motion.start_pose()
+                    if action == 'connect':
+                        self.motion.connect()
+                    elif action == 'enable_motors':
+                        self.motion.enable_motors()
+                    else:
+                        self.motion.start_pose()
                 except SessionError:
                     raise
                 except Exception as error:
                     raise SessionError('Cannot reach the arm; check the robot connection', 503) from error
-            elif action == 'move':
+            elif action in ('move', 'code'):
                 if not owner or self.heartbeat_at is None:
                     raise SessionError('Only the joined learner can move the robot', 403)
                 if not self.motion:
                     raise SessionError('Movement unavailable', 423)
+                if action == 'code':
+                    from lab_code import joint_command
+                    joint, target = joint_command((data or {}).get('code'))
+                    data = {'joint': joint, 'target': target}
                 try:
                     self.motion.move((data or {}).get('joint'), (data or {}).get('delta'), (data or {}).get('target'))
                 except SessionError as error:

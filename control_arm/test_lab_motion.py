@@ -19,6 +19,8 @@ class FakeSDK:
         self.failed_read = None
         self.mode = 0
         self.write_error = False
+        self.torque = {sid: 1 for sid in range(1, 7)}
+        self.torque_writes = []
 
     def ReadPos(self, sid):
         return self.positions[sid], (-1 if self.failed_read == sid else 0), 0
@@ -27,7 +29,12 @@ class FakeSDK:
         return 0, 0, 0
 
     def read1ByteTxRx(self, sid, address):
-        return (self.mode if address == 33 else 1), 0, 0
+        return (self.mode if address == 33 else self.torque[sid]), 0, 0
+
+    def write1ByteTxRx(self, sid, address, value):
+        self.torque_writes.append((sid, address, value, len(self.writes)))
+        self.torque[sid] = value
+        return 0, 0
 
     def read2ByteTxRx(self, sid, address):
         return (100 if address == 9 else 4000), 0, 0
@@ -83,6 +90,43 @@ class MotionTests(unittest.TestCase):
         self.arm()
         self.assertEqual(self.sdk.writes, [])
         self.assertTrue(self.sessions.snapshot()['controlEnabled'])
+
+    def test_enable_motors_preloads_measured_positions_before_torque(self):
+        self.motion.zone = FakeZone()
+        self.sdk.torque = {sid: 0 for sid in range(1, 7)}
+        self.sessions.update(ADMIN, self.sid, 'enable_motors', {'workspaceClear': True})
+        self.assertEqual(len(self.sdk.writes), 6)
+        self.assertTrue(all(target == 2048 for _, target, _, _ in self.sdk.writes))
+        self.assertEqual(len(self.sdk.torque_writes), 6)
+        self.assertTrue(all(address == 40 and value == 1 and prior == 6 for _, address, value, prior in self.sdk.torque_writes))
+        self.assertTrue(self.motion.motors_enabled)
+        self.assertFalse(self.motion.armed)
+
+    def test_enable_motors_requires_admin_confirmation_and_camera(self):
+        for actor, data in [(OWNER, {'workspaceClear': True}), (ADMIN, {})]:
+            with self.assertRaises(SessionError):
+                self.sessions.update(actor, self.sid, 'enable_motors', data)
+        self.camera = False
+        with self.assertRaises(SessionError):
+            self.sessions.update(ADMIN, self.sid, 'enable_motors', {'workspaceClear': True})
+        self.assertEqual(self.sdk.writes, [])
+        self.assertEqual(self.sdk.torque_writes, [])
+
+    def test_enable_motors_bad_feedback_writes_nothing(self):
+        self.sdk.failed_read = 3
+        with self.assertRaises(SessionError):
+            self.sessions.update(ADMIN, self.sid, 'enable_motors', {'workspaceClear': True})
+        self.assertEqual(self.sdk.writes, [])
+        self.assertEqual(self.sdk.torque_writes, [])
+
+    def test_enable_motors_failed_target_never_enables_torque(self):
+        self.motion.zone = FakeZone()
+        self.sdk.write_error = True
+        with self.assertRaises(SessionError):
+            self.sessions.update(ADMIN, self.sid, 'enable_motors', {'workspaceClear': True})
+        self.assertEqual(self.sdk.torque_writes, [])
+        self.assertFalse(self.motion.armed)
+        self.assertIsNotNone(self.motion.fault)
 
     def test_only_admin_can_arm_and_confirmation_required(self):
         for actor, data in [(OWNER, {'workspaceClear': True}), (ADMIN, {})]:
@@ -312,9 +356,34 @@ class MotionTests(unittest.TestCase):
         self.assertFalse(self.motion.armed)
         self.assertIsNone(self.motion.fault)
 
+    def test_zero_pose_matches_play_exactly(self):
+        self.assertEqual(lab_motion.START_POSE, {name: 0 for name in self.ids})
+        self.fold()
+        self.start()
+        self.assertTrue(self.motion.start_state['done'], self.motion.fault)
+        self.assertEqual(set(self.sdk.positions.values()), {2048})
+
+    def test_zero_pose_can_be_requested_from_an_in_range_position(self):
+        self.sdk.positions[self.ids['shoulder_pan']] = raw(10)
+        self.sdk.positions[self.ids['elbow_flex']] = raw(20)
+        self.start()
+        self.assertTrue(self.motion.start_state['done'], self.motion.fault)
+        self.assertEqual(set(self.sdk.positions.values()), {2048})
+
+    def test_motor_enable_holds_current_pose_without_forcing_negative_wrist(self):
+        self.motion.zone = FakeZone(pose='Outside approved zone')
+        self.sdk.positions[self.ids['wrist_flex']] = raw(10)
+        self.sdk.torque = {sid: 0 for sid in range(1, 7)}
+        self.sessions.update(ADMIN, self.sid, 'enable_motors', {'workspaceClear': True})
+        self.assertEqual(self.sdk.positions[self.ids['wrist_flex']], raw(10))
+        self.assertTrue(self.motion.motors_enabled)
+        self.assertFalse(self.motion.armed)
+        with self.assertRaises(SessionError):
+            self.arm()
+
     def test_start_pose_continues_from_part_of_the_way(self):
         # A move that stopped after the wrist and part of the elbow carries on from there.
-        self.fold(wrist_flex=-15, elbow_flex=60)
+        self.fold(wrist_flex=0, elbow_flex=60)
         self.start()
         self.assertTrue(self.motion.start_state['done'], self.motion.fault)
         for name, degrees in lab_motion.START_POSE.items():
@@ -343,9 +412,32 @@ class MotionTests(unittest.TestCase):
         self.fold(elbow_flex=50)
         with self.assertRaises(SessionError) as refused:
             self.start()
-        self.assertIn('folded rest pose', refused.exception.message)
+        self.assertIn('upper arm', refused.exception.message)
         self.assertEqual(self.sdk.writes, [])
         self.assertFalse(self.motion.managed)
+
+    def test_zero_pose_recovery_from_a_clear_out_of_range_pose(self):
+        self.sdk.positions[self.ids['shoulder_pan']] = raw(95)
+        self.start()
+        self.assertTrue(self.motion.start_state['done'], self.motion.fault)
+        self.assertEqual(set(self.sdk.positions.values()), {2048})
+
+    def test_zero_pose_never_moves_with_torque_disabled(self):
+        self.sdk.positions[self.ids['shoulder_pan']] = raw(10)
+        self.sdk.torque[1] = 0
+        with self.assertRaises(SessionError):
+            self.start()
+        self.assertEqual(self.sdk.writes, [])
+
+    def test_zero_pose_geometry_rejection_includes_measured_angles(self):
+        self.sdk.positions[self.ids['shoulder_pan']] = raw(95)
+        from unittest.mock import patch
+        with patch.object(self.motion.zone, 'check_shape', return_value='Table clearance failed'):
+            with self.assertRaises(SessionError) as error:
+                self.start()
+        self.assertIn('Measured:', error.exception.message)
+        self.assertIn('Table clearance', error.exception.message)
+        self.assertEqual(self.sdk.writes, [])
 
     def test_start_pose_says_when_the_arm_is_already_inside_the_ranges(self):
         with self.assertRaises(SessionError) as refused:
