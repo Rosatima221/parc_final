@@ -542,6 +542,44 @@ class MotionTests(unittest.TestCase):
         with self.robot._lock:
             self.assertEqual(self.motion.status()['health'], {})
 
+    def lagging_servos(self, lag_degrees):
+        """Servos that settle short of every target, as a loaded joint does."""
+        lag = round(lag_degrees * UNITS_PER_DEGREE)
+        def write(sid, target, speed, acc):
+            self.sdk.writes.append((sid, target, speed, acc))
+            current = self.sdk.positions[sid]
+            self.sdk.positions[sid] = target if abs(target - current) <= lag else target + (lag if current > target else -lag)
+            return 0, 0
+        self.sdk.WritePosEx = write
+
+    def test_start_pose_finishes_when_joints_settle_a_few_degrees_short(self):
+        self.fold()
+        self.lagging_servos(3.5)  # beyond the old 3-degree arrival window, within ON_TARGET
+        self.start()
+        self.assertTrue(self.motion.start_state['done'], self.motion.fault)
+        self.assertIsNone(self.motion.fault)
+
+    def test_start_pose_still_stops_when_the_elbow_never_moves(self):
+        self.fold()
+        elbow = self.ids['elbow_flex']
+        def write(sid, target, speed, acc):
+            self.sdk.writes.append((sid, target, speed, acc))
+            if sid != elbow:
+                self.sdk.positions[sid] = target
+            return 0, 0
+        self.sdk.WritePosEx = write
+        original = lab_motion.ARRIVE_SECONDS
+        lab_motion.ARRIVE_SECONDS = 0.2
+        try:
+            self.start()
+        finally:
+            lab_motion.ARRIVE_SECONDS = original
+        self.assertFalse(self.motion.start_state['done'])
+        self.assertIn('elbow flex', self.motion.fault)
+        commanded = [target for sid, target, *_ in self.sdk.writes if sid == elbow]
+        lead = abs(commanded[-1] - raw(self.FOLDED['elbow_flex'])) / UNITS_PER_DEGREE
+        self.assertLessEqual(lead, 13)  # the target never runs more than LEAD plus one step ahead
+
     def test_connect_goes_through_the_controller_and_reports_failure(self):
         results = [(True, 'Connected'), (False, 'No such port')]
         self.motion.connect_robot = lambda: results.pop(0)

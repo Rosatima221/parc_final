@@ -34,6 +34,13 @@ START_STEP_DEGREES = 3
 START_SPEED, START_ACC = 100, 10
 ARRIVED_WITHIN = round(3 * UNITS_PER_DEGREE)
 ARRIVE_SECONDS = 8  # a step that hasn't been reached by then means the arm is blocked
+# The servos push in proportion to how far they are from their target, so a joint lifting a load settles a few
+# degrees short of a 3-degree step and never arrives (the elbow stopped 4 degrees short from the folded pose on
+# 2026-11-20 and 2026-11-24). Inside a stage, the next waypoint goes out once every joint is within LEAD of this
+# one, so the target keeps leading the arm by at most LEAD plus one step. A stage's last waypoint must be reached
+# within ON_TARGET degrees. A joint that falls further behind than LEAD still stops the move.
+LEAD = round(9 * UNITS_PER_DEGREE)
+STAGE_END_WITHIN = round(ON_TARGET * UNITS_PER_DEGREE)
 
 # Servo health, read only (addresses from the bundled sms_sts SDK memory table). The SO-101 follower uses the
 # 7.4 V STS3215 on the 5 V supply from its parts list (5.3 V at rest here). The servos are set to drop their
@@ -538,22 +545,24 @@ class LabMotion:
                         self._fail_start('Servo command failed during the move to the start pose; '
                                          'switch off the servo power and check the robot')
                         return
+                stage_end = index + 1 == len(plan) or set(plan[index + 1]) != set(waypoint)
+                within = STAGE_END_WITHIN if stage_end else LEAD
                 arrive_by = time.monotonic() + ARRIVE_SECONDS
                 while True:
                     with self.lock:
                         if abort.is_set():
                             return
                         positions = self.read_positions(self.connected())
-                    if all(abs(positions[name] - raw) <= ARRIVED_WITHIN for name, raw in waypoint.items()):
+                    if all(abs(positions[name] - raw) <= within for name, raw in waypoint.items()):
                         break
                     if time.monotonic() > arrive_by:
                         with self.lock:
                             if not abort.is_set():
                                 behind = ', '.join(
                                     f"{name.replace('_', ' ')} {abs(positions[name] - raw) / UNITS_PER_DEGREE:.0f}° short"
-                                    for name, raw in waypoint.items() if abs(positions[name] - raw) > ARRIVED_WITHIN)
+                                    for name, raw in waypoint.items() if abs(positions[name] - raw) > within)
                                 note = self.stall_note(self.connected(), [
-                                    name for name, raw in waypoint.items() if abs(positions[name] - raw) > ARRIVED_WITHIN])
+                                    name for name, raw in waypoint.items() if abs(positions[name] - raw) > within])
                                 self._fail_start(f'The arm stopped following the move to the start pose ({behind}) and is '
                                                  'holding. Check that nothing is in the way, then press Move to start pose '
                                                  'again to continue from here.' + note)
