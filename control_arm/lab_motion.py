@@ -27,7 +27,16 @@ JOINT_LIMITS = {
 # folded past 88 degrees: lift the wrist away from the shoulder, unfold the elbow, raise the shoulder, then swing the
 # base, roll the wrist and open the gripper. Unfolding the elbow first swung the gripper into the upper arm.
 START_POSE = {name: 0 for name in JOINT_LIMITS}  # Play page's Zero Pose, explicitly requested by staff.
-START_STAGES = (('wrist_flex',), ('elbow_flex',), ('shoulder_lift',), ('shoulder_pan', 'wrist_roll', 'gripper'))
+# From the folded rest: lift the wrist, then raise the shoulder and unfold the elbow together, then the rest.
+# Unfolding the elbow first stretches the arm out backwards: on 2026-11-24 it reached the wall behind the arm
+# (about 6.6 cm behind the base centre in the model). Together, the arm never reaches further back than it does
+# at rest (4.6 cm) and stays at least 11 cm above the table. An arm that is already unfolded with the shoulder
+# still folded back (pointing up) raises the shoulder first, which moves it away from the wall at once.
+START_STAGES = (('wrist_flex',), ('shoulder_lift', 'elbow_flex'), ('shoulder_pan', 'wrist_roll', 'gripper'))
+UNFOLDED_STAGES = (('wrist_flex',), ('shoulder_lift',), ('elbow_flex',), ('shoulder_pan', 'wrist_roll', 'gripper'))
+# No part of the arm may go further back than this on the way to the start pose (metres, model frame, x forward),
+# unless it is already further back, in which case it may only come forward.
+REAR_LIMIT = -0.05
 FOLDED_REST = {'shoulder_lift': (-125, -80), 'elbow_flex': (88, 115), 'wrist_flex': (40, 100)}  # degrees
 ON_TARGET = 4  # degrees from a start angle that count as that stage being done
 START_STEP_DEGREES = 3
@@ -65,8 +74,7 @@ def on_start_route(pose):
         return min(low, START_POSE[name]) - ON_TARGET <= pose[name] <= max(high, START_POSE[name]) + ON_TARGET
 
     return ((folded('shoulder_lift') and folded('elbow_flex') and between('wrist_flex'))
-            or (near('wrist_flex') and folded('shoulder_lift') and between('elbow_flex'))
-            or (near('wrist_flex') and near('elbow_flex') and between('shoulder_lift')))
+            or (near('wrist_flex') and between('shoulder_lift') and between('elbow_flex')))
 
 
 class ServoGate:
@@ -393,7 +401,9 @@ class LabMotion:
             angles = ', '.join(f'{name}={value:.1f}°' for name, value in initial_pose.items())
             raise SessionError('Cannot prepare Zero Pose with this folded shoulder/elbow combination: the gripper may hit the upper arm. Measured: ' + angles, 400)
         plan = []
-        for stage in START_STAGES:
+        unfolded = (initial_pose['elbow_flex'] <= JOINT_LIMITS['elbow_flex'][1] + ON_TARGET
+                    and initial_pose['shoulder_lift'] < JOINT_LIMITS['shoulder_lift'][0])
+        for stage in (UNFOLDED_STAGES if unfolded else START_STAGES):
             goal = {name: round(2048 + START_POSE[name] * UNITS_PER_DEGREE) for name in stage}
             steps = max(1, math.ceil(max(abs(goal[name] - current[name]) for name in stage)
                                      / UNITS_PER_DEGREE / START_STEP_DEGREES))
@@ -423,11 +433,44 @@ class LabMotion:
                         angles = ', '.join(f'{name}={value:.1f}°' for name, value in initial_pose.items())
                         raise SessionError('Cannot move from the measured pose to Zero Pose: ' + reason + ' Measured: ' + angles, 400)
             pose.update(waypoint)
-            if set(waypoint) == set(START_STAGES[3]):
-                reason = self.zone.check_shape(self.zone.to_model({name: self.degrees(raw) for name, raw in pose.items()}))
+        self.check_route_clear(measured, plan)
+        return plan
+
+    @staticmethod
+    def rearmost(zone, model_pose):
+        return min(point[0] for group in zone.points(model_pose).values() for point in group)
+
+    def check_route_clear(self, measured, plan):
+        """Every degree of the route after the wrist stage keeps clear of the table, the base and the wall behind."""
+        has_points = callable(getattr(self.zone, 'points', None))
+        pose = {name: self.degrees(raw) for name, raw in measured.items()}
+        rear_floor = None
+        if has_points:
+            rear_floor = min(REAR_LIMIT, self.rearmost(self.zone, self.zone.to_model(pose))) - 0.001
+        for waypoint in plan:
+            after = {name: self.degrees(raw) for name, raw in waypoint.items()}
+            if set(waypoint) == {'wrist_flex'}:
+                # Lifting the wrist at rest: the model puts the folded arm against its base, so this stage is
+                # only allowed from the folded rest pose (on_start_route) and isn't shape-checked.
+                pose.update(after)
+                continue
+            before = dict(pose)
+            samples = max(1, math.ceil(max(abs(after[name] - before[name]) for name in after)))
+            for index in range(1, samples + 1):
+                sample = dict(before, **{name: before[name] + (after[name] - before[name]) * index / samples
+                                         for name in after})
+                model = self.zone.to_model(sample)
+                # Near the folded rest the model puts the arm against its own base, so the table and base check
+                # starts once the shoulder or the elbow has left its rest range. The wall check applies throughout.
+                at_rest = all(FOLDED_REST[name][0] <= sample[name] <= FOLDED_REST[name][1]
+                              for name in ('shoulder_lift', 'elbow_flex'))
+                reason = None if at_rest else self.zone.check_shape(model)
                 if reason:
                     raise SessionError('The path to the start pose is not safe. ' + reason, 400)
-        return plan
+                if has_points and self.rearmost(self.zone, model) < rear_floor:
+                    raise SessionError('The path to the start pose would reach back toward the wall behind the arm, '
+                                       'so it was refused. Move the arm forward with local Play first.', 400)
+            pose.update(after)
 
     def start_pose(self):
         if self.armed or self.starting:

@@ -343,8 +343,13 @@ class MotionTests(unittest.TestCase):
         for sid in order:
             if names[sid] not in seen:
                 seen.append(names[sid])
-        # The wrist lifts away from the shoulder first, then the elbow unfolds, then the shoulder lifts.
-        self.assertEqual(seen[:3], ['wrist_flex', 'elbow_flex', 'shoulder_lift'])
+        # The wrist lifts away from the shoulder first, then the shoulder and the elbow move together.
+        self.assertEqual(seen[0], 'wrist_flex')
+        lift, elbow = self.ids['shoulder_lift'], self.ids['elbow_flex']
+        lift_writes = [index for index, sid in enumerate(order) if sid == lift]
+        elbow_writes = [index for index, sid in enumerate(order) if sid == elbow]
+        self.assertLess(abs(lift_writes[0] - elbow_writes[0]), 3)
+        self.assertLess(abs(lift_writes[-1] - elbow_writes[-1]), 3)
         self.assertTrue(all(speed == lab_motion.START_SPEED for _, _, speed, _ in self.sdk.writes))
         # Each step is a few degrees at most.
         previous = {}
@@ -579,6 +584,37 @@ class MotionTests(unittest.TestCase):
         commanded = [target for sid, target, *_ in self.sdk.writes if sid == elbow]
         lead = abs(commanded[-1] - raw(self.FOLDED['elbow_flex'])) / UNITS_PER_DEGREE
         self.assertLessEqual(lead, 13)  # the target never runs more than LEAD plus one step ahead
+
+    # Measured on the real arm on 2026-11-24 after the elbow-first route reached the wall: pointing up.
+    POINTING_UP = {'shoulder_pan': 10.5, 'shoulder_lift': -103.5, 'elbow_flex': 12, 'wrist_flex': 0.6,
+                   'wrist_roll': 8.5, 'gripper': 3.6}
+
+    def test_start_pose_from_pointing_up_raises_the_shoulder_first(self):
+        self.fold(**self.POINTING_UP)
+        plan = self.motion.plan_start({sid_name: self.sdk.positions[sid] for sid_name, sid in self.ids.items()})
+        moving = [set(waypoint) for waypoint in plan if set(waypoint) != {'wrist_flex'}]
+        self.assertEqual(moving[0], {'shoulder_lift'})
+        first_elbow = next(index for index, joints in enumerate(moving) if joints == {'elbow_flex'})
+        self.assertTrue(all(joints == {'shoulder_lift'} for joints in moving[:first_elbow]))
+
+    def test_elbow_first_route_is_refused_for_the_wall(self):
+        # The order used until 2026-11-24, which stretched the arm out backwards into the wall.
+        self.fold(shoulder_pan=-2.7, shoulder_lift=-110.1, elbow_flex=98.9, wrist_flex=78.1, wrist_roll=8.5)
+        measured = {name: self.sdk.positions[sid] for name, sid in self.ids.items()}
+        original = lab_motion.START_STAGES
+        lab_motion.START_STAGES = (('wrist_flex',), ('elbow_flex',), ('shoulder_lift',),
+                                   ('shoulder_pan', 'wrist_roll', 'gripper'))
+        try:
+            with self.assertRaises(SessionError) as refusal:
+                self.motion.plan_start(measured)
+        finally:
+            lab_motion.START_STAGES = original
+        self.assertIn('wall', str(refusal.exception))
+
+    def test_route_from_rest_never_reaches_behind_the_rest_pose(self):
+        self.fold(shoulder_pan=-2.7, shoulder_lift=-110.1, elbow_flex=98.9, wrist_flex=78.1, wrist_roll=8.5)
+        measured = {name: self.sdk.positions[sid] for name, sid in self.ids.items()}
+        self.motion.plan_start(measured)  # raises if any point goes behind REAR_LIMIT or hits the table
 
     def test_connect_goes_through_the_controller_and_reports_failure(self):
         results = [(True, 'Connected'), (False, 'No such port')]
