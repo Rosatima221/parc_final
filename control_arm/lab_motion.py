@@ -29,8 +29,10 @@ JOINT_LIMITS = {
 # The start pose: upper arm up, forearm forward, inside the approved ranges. The all-zero Play pose only leans the
 # upper arm about 65 degrees and meets the forearm at about 70 degrees (SO-101 model, 2026-11-26). Shoulder -30 is
 # the approved limit, which gives the upper arm about 80 degrees. Elbow 13 tilts the forearm about 13 degrees up
-# (elbow 26 keeps it level). Lift and elbow move together.
-START_POSE = {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 13, 'wrist_flex': 0, 'wrist_roll': 0, 'gripper': 0}
+# (elbow 26 keeps it level). Lift and elbow move together. Under gravity the servos (default gains P=16, I=0, D=32,
+# as LeRobot sets for the SO-101 follower) settle about 5 degrees short: shoulder -25, elbow 18, wrist +1 (2026-11-26).
+# The wrist target is -3 so it settles inside its approved range (-30..0) instead of just above it.
+START_POSE = {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 13, 'wrist_flex': -3, 'wrist_roll': 0, 'gripper': 0}
 # From the folded rest: lift the wrist, then raise the shoulder and unfold the elbow together, then the rest.
 # Unfolding the elbow first stretches the arm out backwards: on 2026-11-24 it reached the wall behind the arm
 # (about 6.6 cm behind the base centre in the model). Together, the arm never reaches further back than it does
@@ -51,9 +53,9 @@ ARRIVE_SECONDS = 8  # a step that hasn't been reached by then means the arm is b
 # degrees short of a 3-degree step and never arrives (the elbow stopped 4 degrees short from the folded pose on
 # 2026-11-20 and 2026-11-24). Inside a stage, the next waypoint goes out once every joint is within LEAD of this
 # one, so the target keeps leading the arm by at most LEAD plus one step. A stage's last waypoint must be reached
-# within ON_TARGET degrees. A joint that falls further behind than LEAD still stops the move.
+# within 6 degrees: the servos hold a loaded joint about 5 degrees short and don't close the gap. A joint that falls further behind than LEAD still stops the move.
 LEAD = round(9 * UNITS_PER_DEGREE)
-STAGE_END_WITHIN = round(ON_TARGET * UNITS_PER_DEGREE)
+STAGE_END_WITHIN = round(6 * UNITS_PER_DEGREE)  # gravity leaves a loaded joint about 5 degrees short at the end
 
 # Servo health, read only (addresses from the bundled sms_sts SDK memory table). The SO-101 follower uses the
 # 7.4 V STS3215 on the 5 V supply from its parts list (5.3 V at rest here). The servos are set to drop their
@@ -487,7 +489,10 @@ class LabMotion:
         robot = self.connected()
         measured = self.read_positions(robot)
         self.positions = dict(measured)
-        if all(abs(measured[name] - (2048 + START_POSE[name] * UNITS_PER_DEGREE)) <= ARRIVED_WITHIN for name in START_POSE):
+        degrees = {name: self.degrees(raw) for name, raw in measured.items()}
+        in_ranges = all(low <= degrees[name] <= high for name, (low, high) in JOINT_LIMITS.items())
+        if in_ranges and all(abs(measured[name] - (2048 + START_POSE[name] * UNITS_PER_DEGREE)) <= STAGE_END_WITHIN
+                             for name in START_POSE):
             raise SessionError('The arm is already at the start pose. Arm the controls.')
         plan = self.plan_start(measured)
         with robot._lock:

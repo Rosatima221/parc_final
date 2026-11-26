@@ -367,7 +367,7 @@ class MotionTests(unittest.TestCase):
 
     def test_start_pose_is_the_upper_arm_up_forearm_forward_shape(self):
         self.assertEqual(lab_motion.START_POSE, {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 13,
-                                                 'wrist_flex': 0, 'wrist_roll': 0, 'gripper': 0})
+                                                 'wrist_flex': -3, 'wrist_roll': 0, 'gripper': 0})
         for name, (low, high) in lab_motion.JOINT_LIMITS.items():
             self.assertTrue(low <= lab_motion.START_POSE[name] <= high, name)
         self.fold()
@@ -563,7 +563,8 @@ class MotionTests(unittest.TestCase):
         def write(sid, target, speed, acc):
             self.sdk.writes.append((sid, target, speed, acc))
             current = self.sdk.positions[sid]
-            self.sdk.positions[sid] = target if abs(target - current) <= lag else target + (lag if current > target else -lag)
+            # Gravity: the joint settles short of any target it is sent, on the side it came from.
+            self.sdk.positions[sid] = target if target == current else target + (lag if current > target else -lag)
             return 0, 0
         self.sdk.WritePosEx = write
 
@@ -573,6 +574,33 @@ class MotionTests(unittest.TestCase):
         self.start()
         self.assertTrue(self.motion.start_state['done'], self.motion.fault)
         self.assertIsNone(self.motion.fault)
+
+    def test_start_pose_finishes_when_a_loaded_joint_settles_five_degrees_short(self):
+        self.fold()
+        self.lagging_servos(5)  # what gravity does to the shoulder and elbow on the real arm
+        self.start()
+        self.assertTrue(self.motion.start_state['done'], self.motion.fault)
+        self.assertIsNone(self.motion.fault)
+
+    def test_start_pose_moves_the_wrist_in_when_it_settled_just_outside_its_range(self):
+        # Measured on the real arm on 2026-11-26: close to the start pose, but the wrist at +1.2 (range -30..0).
+        for name, degrees in dict(lab_motion.START_POSE, shoulder_lift=-25.2, elbow_flex=17.8, wrist_flex=1.2).items():
+            self.sdk.positions[self.ids[name]] = raw(degrees)
+        self.start()
+        self.assertTrue(self.motion.start_state['done'], self.motion.fault)
+        self.assertLess(self.sdk.positions[self.ids['wrist_flex']], 2048)
+
+    def test_start_pose_still_stops_when_a_joint_settles_seven_degrees_short(self):
+        self.fold()
+        self.lagging_servos(7)
+        original = lab_motion.ARRIVE_SECONDS
+        lab_motion.ARRIVE_SECONDS = 0.2
+        try:
+            self.start()
+        finally:
+            lab_motion.ARRIVE_SECONDS = original
+        self.assertFalse(self.motion.start_state['done'])
+        self.assertIn('stopped following', self.motion.fault)
 
     def test_start_pose_still_stops_when_the_elbow_never_moves(self):
         self.fold()
