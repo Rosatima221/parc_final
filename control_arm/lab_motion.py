@@ -26,7 +26,10 @@ JOINT_LIMITS = {
 # Play page. One stage at a time, in the order checked against the SO-101 model from rest poses with the elbow
 # folded past 88 degrees: lift the wrist away from the shoulder, unfold the elbow, raise the shoulder, then swing the
 # base, roll the wrist and open the gripper. Unfolding the elbow first swung the gripper into the upper arm.
-START_POSE = {name: 0 for name in JOINT_LIMITS}  # Play page's Zero Pose, explicitly requested by staff.
+# The start pose: upper arm up, forearm forward, inside the approved ranges. The all-zero Play pose only leans the
+# upper arm about 65 degrees and meets the forearm at about 70 degrees (SO-101 model, 2026-11-26). Shoulder -30 is
+# the approved limit, which gives the upper arm about 80 degrees with the forearm level. Lift and elbow move together.
+START_POSE = {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 26, 'wrist_flex': 0, 'wrist_roll': 0, 'gripper': 0}
 # From the folded rest: lift the wrist, then raise the shoulder and unfold the elbow together, then the rest.
 # Unfolding the elbow first stretches the arm out backwards: on 2026-11-24 it reached the wall behind the arm
 # (about 6.6 cm behind the base centre in the model). Together, the arm never reaches further back than it does
@@ -394,15 +397,16 @@ class LabMotion:
             initial_pose['elbow_flex'] > JOINT_LIMITS['elbow_flex'][1] or
             initial_pose['wrist_flex'] > JOINT_LIMITS['wrist_flex'][1])
         folded_low, folded_high = FOLDED_REST['shoulder_lift']
-        if (not inside and not known_folded_route and
+        # Pointing up (shoulder folded back, elbow unfolded) is handled by the shoulder-first route below.
+        unfolded = (initial_pose['elbow_flex'] <= JOINT_LIMITS['elbow_flex'][1] + ON_TARGET
+                    and initial_pose['shoulder_lift'] < JOINT_LIMITS['shoulder_lift'][0])
+        if (not inside and not known_folded_route and not unfolded and
                 folded_low <= initial_pose['shoulder_lift'] <= folded_high and
                 initial_pose['elbow_flex'] < FOLDED_REST['elbow_flex'][0]):
             # Shape checks do not model gripper/upper-arm self-collision here.
             angles = ', '.join(f'{name}={value:.1f}°' for name, value in initial_pose.items())
-            raise SessionError('Cannot prepare Zero Pose with this folded shoulder/elbow combination: the gripper may hit the upper arm. Measured: ' + angles, 400)
+            raise SessionError('Cannot prepare the start pose with this folded shoulder/elbow combination: the gripper may hit the upper arm. Measured: ' + angles, 400)
         plan = []
-        unfolded = (initial_pose['elbow_flex'] <= JOINT_LIMITS['elbow_flex'][1] + ON_TARGET
-                    and initial_pose['shoulder_lift'] < JOINT_LIMITS['shoulder_lift'][0])
         for stage in (UNFOLDED_STAGES if unfolded else START_STAGES):
             goal = {name: round(2048 + START_POSE[name] * UNITS_PER_DEGREE) for name in stage}
             steps = max(1, math.ceil(max(abs(goal[name] - current[name]) for name in stage)
@@ -418,7 +422,7 @@ class LabMotion:
                     {name: self.degrees(raw) for name, raw in pose.items()},
                     {name: self.degrees(raw) for name, raw in waypoint.items()})
                 if reason:
-                    raise SessionError('The path to Zero Pose is not safe. ' + reason, 400)
+                    raise SessionError('The path to the start pose is not safe. ' + reason, 400)
             elif not known_folded_route:
                 # Returning into the approved range is allowed only after checking
                 # the measured path. Normal learner moves still enforce all ranges.
@@ -431,7 +435,7 @@ class LabMotion:
                     reason = self.zone.check_shape(self.zone.to_model(sample))
                     if reason:
                         angles = ', '.join(f'{name}={value:.1f}°' for name, value in initial_pose.items())
-                        raise SessionError('Cannot move from the measured pose to Zero Pose: ' + reason + ' Measured: ' + angles, 400)
+                        raise SessionError('Cannot move from the measured pose to the start pose: ' + reason + ' Measured: ' + angles, 400)
             pose.update(waypoint)
         self.check_route_clear(measured, plan)
         return plan
@@ -482,19 +486,19 @@ class LabMotion:
         robot = self.connected()
         measured = self.read_positions(robot)
         self.positions = dict(measured)
-        if all(abs(measured[name] - 2048) <= 1 for name in START_POSE):
-            raise SessionError('The arm is already inside Zero Pose. Arm the controls.')
+        if all(abs(measured[name] - (2048 + START_POSE[name] * UNITS_PER_DEGREE)) <= ARRIVED_WITHIN for name in START_POSE):
+            raise SessionError('The arm is already at the start pose. Arm the controls.')
         plan = self.plan_start(measured)
         with robot._lock:
             for name, sid in self.joint_ids().items():
                 if (self.checked(robot.servo.read1ByteTxRx(sid, 33), name) != 0 or
                         self.checked(robot.servo.read1ByteTxRx(sid, 40), name) != 1 or
                         self.checked(robot.servo.ReadMoving(sid), name) != 0):
-                    raise SessionError('Enable motors and wait for a stationary arm before Zero Pose: ' + name)
+                    raise SessionError('Enable motors and wait for a stationary arm before the start pose: ' + name)
                 lo = self.checked(robot.servo.read2ByteTxRx(sid, 9), name, True)
                 hi = self.checked(robot.servo.read2ByteTxRx(sid, 11), name, True)
                 if lo >= hi or not lo <= measured[name] <= hi or any(name in point and not lo <= point[name] <= hi for point in plan):
-                    raise SessionError('Zero Pose path exceeds servo hardware limits: ' + name)
+                    raise SessionError('Start pose path exceeds servo hardware limits: ' + name)
         self.fault = None
         self.managed = True
         self.starting = True

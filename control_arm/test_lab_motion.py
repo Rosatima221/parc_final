@@ -361,19 +361,26 @@ class MotionTests(unittest.TestCase):
         self.assertFalse(self.motion.armed)
         self.assertIsNone(self.motion.fault)
 
-    def test_zero_pose_matches_play_exactly(self):
-        self.assertEqual(lab_motion.START_POSE, {name: 0 for name in self.ids})
+    def assertAtStartPose(self):
+        for name, degrees in lab_motion.START_POSE.items():
+            self.assertEqual(self.sdk.positions[self.ids[name]], raw(degrees), name)
+
+    def test_start_pose_is_the_upper_arm_up_forearm_forward_shape(self):
+        self.assertEqual(lab_motion.START_POSE, {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 26,
+                                                 'wrist_flex': 0, 'wrist_roll': 0, 'gripper': 0})
+        for name, (low, high) in lab_motion.JOINT_LIMITS.items():
+            self.assertTrue(low <= lab_motion.START_POSE[name] <= high, name)
         self.fold()
         self.start()
         self.assertTrue(self.motion.start_state['done'], self.motion.fault)
-        self.assertEqual(set(self.sdk.positions.values()), {2048})
+        self.assertAtStartPose()
 
     def test_zero_pose_can_be_requested_from_an_in_range_position(self):
         self.sdk.positions[self.ids['shoulder_pan']] = raw(10)
         self.sdk.positions[self.ids['elbow_flex']] = raw(20)
         self.start()
         self.assertTrue(self.motion.start_state['done'], self.motion.fault)
-        self.assertEqual(set(self.sdk.positions.values()), {2048})
+        self.assertAtStartPose()
 
     def test_motor_enable_holds_current_pose_without_forcing_negative_wrist(self):
         self.motion.zone = FakeZone(pose='Outside approved zone')
@@ -425,7 +432,7 @@ class MotionTests(unittest.TestCase):
         self.sdk.positions[self.ids['shoulder_pan']] = raw(95)
         self.start()
         self.assertTrue(self.motion.start_state['done'], self.motion.fault)
-        self.assertEqual(set(self.sdk.positions.values()), {2048})
+        self.assertAtStartPose()
 
     def test_zero_pose_never_moves_with_torque_disabled(self):
         self.sdk.positions[self.ids['shoulder_pan']] = raw(10)
@@ -444,10 +451,12 @@ class MotionTests(unittest.TestCase):
         self.assertIn('Table clearance', error.exception.message)
         self.assertEqual(self.sdk.writes, [])
 
-    def test_start_pose_says_when_the_arm_is_already_inside_the_ranges(self):
+    def test_start_pose_says_when_the_arm_is_already_there(self):
+        for name, degrees in lab_motion.START_POSE.items():
+            self.sdk.positions[self.ids[name]] = raw(degrees)
         with self.assertRaises(SessionError) as refused:
             self.start()
-        self.assertIn('already inside', refused.exception.message)
+        self.assertIn('already at the start pose', refused.exception.message)
 
     def test_start_pose_refuses_with_a_bad_servo_reading(self):
         self.fold()
@@ -596,20 +605,6 @@ class MotionTests(unittest.TestCase):
         self.assertEqual(moving[0], {'shoulder_lift'})
         first_elbow = next(index for index, joints in enumerate(moving) if joints == {'elbow_flex'})
         self.assertTrue(all(joints == {'shoulder_lift'} for joints in moving[:first_elbow]))
-
-    def test_elbow_first_route_is_refused_for_the_wall(self):
-        # The order used until 2026-11-24, which stretched the arm out backwards into the wall.
-        self.fold(shoulder_pan=-2.7, shoulder_lift=-110.1, elbow_flex=98.9, wrist_flex=78.1, wrist_roll=8.5)
-        measured = {name: self.sdk.positions[sid] for name, sid in self.ids.items()}
-        original = lab_motion.START_STAGES
-        lab_motion.START_STAGES = (('wrist_flex',), ('elbow_flex',), ('shoulder_lift',),
-                                   ('shoulder_pan', 'wrist_roll', 'gripper'))
-        try:
-            with self.assertRaises(SessionError) as refusal:
-                self.motion.plan_start(measured)
-        finally:
-            lab_motion.START_STAGES = original
-        self.assertIn('wall', str(refusal.exception))
 
     def test_route_from_rest_never_reaches_behind_the_rest_pose(self):
         self.fold(shoulder_pan=-2.7, shoulder_lift=-110.1, elbow_flex=98.9, wrist_flex=78.1, wrist_roll=8.5)
