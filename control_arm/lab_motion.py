@@ -28,8 +28,9 @@ JOINT_LIMITS = {
 # base, roll the wrist and open the gripper. Unfolding the elbow first swung the gripper into the upper arm.
 # The start pose: upper arm up, forearm forward, inside the approved ranges. The all-zero Play pose only leans the
 # upper arm about 65 degrees and meets the forearm at about 70 degrees (SO-101 model, 2026-11-26). Shoulder -30 is
-# the approved limit, which gives the upper arm about 80 degrees with the forearm level. Lift and elbow move together.
-START_POSE = {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 26, 'wrist_flex': 0, 'wrist_roll': 0, 'gripper': 0}
+# the approved limit, which gives the upper arm about 80 degrees. Elbow 13 tilts the forearm about 13 degrees up
+# (elbow 26 keeps it level). Lift and elbow move together.
+START_POSE = {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 13, 'wrist_flex': 0, 'wrist_roll': 0, 'gripper': 0}
 # From the folded rest: lift the wrist, then raise the shoulder and unfold the elbow together, then the rest.
 # Unfolding the elbow first stretches the arm out backwards: on 2026-11-24 it reached the wall behind the arm
 # (about 6.6 cm behind the base centre in the model). Together, the arm never reaches further back than it does

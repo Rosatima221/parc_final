@@ -366,7 +366,7 @@ class MotionTests(unittest.TestCase):
             self.assertEqual(self.sdk.positions[self.ids[name]], raw(degrees), name)
 
     def test_start_pose_is_the_upper_arm_up_forearm_forward_shape(self):
-        self.assertEqual(lab_motion.START_POSE, {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 26,
+        self.assertEqual(lab_motion.START_POSE, {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 13,
                                                  'wrist_flex': 0, 'wrist_roll': 0, 'gripper': 0})
         for name, (low, high) in lab_motion.JOINT_LIMITS.items():
             self.assertTrue(low <= lab_motion.START_POSE[name] <= high, name)
