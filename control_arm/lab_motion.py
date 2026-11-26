@@ -58,7 +58,7 @@ STAGE_END_WITHIN = round(ON_TARGET * UNITS_PER_DEGREE)
 # Servo health, read only (addresses from the bundled sms_sts SDK memory table). The SO-101 follower uses the
 # 7.4 V STS3215 on the 5 V supply from its parts list (5.3 V at rest here). The servos are set to drop their
 # torque below 4.0 V, or after 2 s above 80 % load, so a stalled joint reports its load, voltage and flags.
-VOLTAGE, TEMPERATURE, STATUS, LOAD = 62, 63, 65, 60
+VOLTAGE, TEMPERATURE, STATUS, LOAD, CURRENT = 62, 63, 65, 60, 69
 LOW_VOLTAGE = 4.5  # close to the 4.0 V cut-off
 HEALTH_SECONDS = 2
 ERROR_FLAGS = {0: 'voltage', 1: 'angle sensor', 2: 'temperature', 3: 'current', 5: 'overload'}
@@ -526,7 +526,8 @@ class LabMotion:
             for name, sid in self.joint_ids().items():
                 values = {}
                 for key, read, address in (('volts', 'read1ByteTxRx', VOLTAGE), ('celsius', 'read1ByteTxRx', TEMPERATURE),
-                                           ('flags', 'read1ByteTxRx', STATUS), ('load', 'read2ByteTxRx', LOAD)):
+                                           ('flags', 'read1ByteTxRx', STATUS), ('load', 'read2ByteTxRx', LOAD),
+                                           ('current', 'read2ByteTxRx', CURRENT)):
                     value, comm, _ = getattr(robot.servo, read)(sid, address)
                     if comm == 0 and type(value) is int:
                         values[key] = value
@@ -534,6 +535,9 @@ class LabMotion:
                     values['volts'] = values['volts'] / 10
                 if 'load' in values:
                     values['load'] = (values['load'] & 0x3FF) / 10  # percent of full torque; bit 10 is the direction
+                if 'current' in values:
+                    values['amps'] = round((values['current'] & 0x7FFF) * 0.0065, 2)  # 6.5 mA per unit
+                    del values['current']
                 if 'flags' in values:
                     values['errors'] = [label for bit, label in ERROR_FLAGS.items() if values['flags'] >> bit & 1]
                     del values['flags']
@@ -556,6 +560,8 @@ class LabMotion:
                 details.append(f"{servo['load']:.0f}% load")
             if 'volts' in servo:
                 details.append(f"{servo['volts']:.1f} V")
+            if 'amps' in servo:
+                details.append(f"{servo['amps']:.2f} A")
             if servo.get('errors'):
                 details.append('protection: ' + ', '.join(servo['errors']))
             if details:

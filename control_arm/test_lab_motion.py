@@ -520,7 +520,8 @@ class MotionTests(unittest.TestCase):
     def test_start_stop_reports_what_the_stalled_servo_reads(self):
         self.stall_start(53, flags=1 << 5)
         self.assertIn('stopped following', self.motion.fault)
-        self.assertIn('wrist flex reads 95% load, 5.3 V, protection: overload', self.motion.fault)
+        self.assertIn('wrist flex reads 95% load, 5.3 V, ', self.motion.fault)
+        self.assertIn('protection: overload', self.motion.fault)
         self.assertNotIn('cut-off', self.motion.fault)
 
     def test_start_stop_warns_near_the_voltage_cut_off(self):
@@ -548,7 +549,7 @@ class MotionTests(unittest.TestCase):
         self.sdk.read2ByteTxRx = lambda sid, address: ((1 << 10) | 250 if address == lab_motion.LOAD else 0, 0, 0)
         self.motion.health_at = float('-inf')  # skip the reading cached when the session started
         elbow = self.motion.status()['health']['elbow_flex']
-        self.assertEqual(elbow, {'volts': 7.4, 'celsius': 31, 'load': 25.0, 'errors': ['voltage', 'overload']})
+        self.assertEqual(elbow, {'volts': 7.4, 'celsius': 31, 'load': 25.0, 'amps': 0.0, 'errors': ['voltage', 'overload']})
         self.assertEqual(self.sdk.writes, [])
 
     def test_status_skips_health_when_the_bus_is_busy(self):
