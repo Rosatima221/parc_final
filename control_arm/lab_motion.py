@@ -52,6 +52,10 @@ HOME_POSE = {'shoulder_pan': 0, 'shoulder_lift': -110, 'elbow_flex': 97, 'wrist_
 # A joint driven to the end of its slider range can read a few degrees beyond it (the shoulder read 1.8 degrees past 0
 # on 2026-11-27, with gravity pulling the arm forward). That is still a normal pose to send home from.
 HOME_MARGIN = 6  # degrees
+# The same applies to the sliders: a joint at its end stop reads a degree or two past it, and that must not lock the
+# arm. Within this margin a reading counts as the end of the range, for the range and safe-zone checks.
+RANGE_MARGIN = 6  # degrees
+RANGE_MARGIN_UNITS = round(RANGE_MARGIN * UNITS_PER_DEGREE)
 HOME_STAGES = (('shoulder_pan', 'wrist_roll', 'gripper'), ('shoulder_lift', 'elbow_flex'), ('wrist_flex',))
 ON_TARGET = 4  # degrees from a start angle that count as that stage being done
 START_STEP_DEGREES = 3
@@ -175,9 +179,18 @@ class LabMotion:
         # The Play convention: raw 2048 is 0°, whatever the direction setting.
         return (raw - 2048) / UNITS_PER_DEGREE
 
+    @staticmethod
+    def within_range(degrees):
+        """Readings a few degrees past a joint's range count as its end stop, so the arm can still move from there."""
+        fixed = dict(degrees)
+        for name, (low, high) in JOINT_LIMITS.items():
+            if name in fixed and (low - RANGE_MARGIN <= fixed[name] < low or high < fixed[name] <= high + RANGE_MARGIN):
+                fixed[name] = min(max(fixed[name], low), high)
+        return fixed
+
     def zone_reason(self, measured, joint, target):
         """Why moving joint to target would leave the safe zone, or None."""
-        now = {name: self.degrees(raw) for name, raw in measured.items()}
+        now = self.within_range({name: self.degrees(raw) for name, raw in measured.items()})
         goal = {joint: self.degrees(target)}
         # Other joints may still be travelling to earlier targets, so check from both ends of that travel.
         pending = dict(now, **{name: self.degrees(raw) for name, raw in self.targets.items() if name != joint})
@@ -331,7 +344,9 @@ class LabMotion:
                              min(math.floor(2048 + maximum * UNITS_PER_DEGREE),
                                  round(2048 + target_degrees * UNITS_PER_DEGREE)))
             lo, hi = self.bounds[joint]
-            if not lo <= pos <= hi or not lo <= target <= hi:
+            # The target must be inside the range. The joint itself may read just past its end stop (sag, overshoot),
+            # and must still be able to come back, and the other joints must still be able to move.
+            if not lo - RANGE_MARGIN_UNITS <= pos <= hi + RANGE_MARGIN_UNITS or not lo <= target <= hi:
                 raise SessionError('Step would leave the approved joint limits', 400)
             reason = self.zone_reason(measured, joint, target)
             if reason:

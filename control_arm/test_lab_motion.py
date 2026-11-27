@@ -245,6 +245,24 @@ class MotionTests(unittest.TestCase):
         self.move('shoulder_pan', -1)
         self.assertEqual(self.sdk.writes[-1][1], 2048 - 11)
 
+    def test_a_joint_reading_just_past_its_end_stop_does_not_lock_the_arm(self):
+        self.arm()
+        self.motion.zone = FakeZone()
+        self.sdk.positions[self.ids['shoulder_lift']] = raw(1.9)  # the slider at 0 reads a little past it
+        self.sessions.update(OWNER, self.sid, 'move', {'joint': 'elbow_flex', 'delta': 1})
+        start, _ = self.motion.zone.moves[-1]
+        self.assertEqual(start['shoulder_lift'], 0)  # the zone is asked about the end stop, not 1.9
+        self.now += 0.6
+        self.sessions.update(OWNER, self.sid, 'move', {'joint': 'shoulder_lift', 'delta': -1})  # and it can come back
+        self.assertEqual(self.sdk.writes[-1][0], self.ids['shoulder_lift'])
+
+    def test_a_joint_far_past_its_range_still_refuses_moves(self):
+        self.arm()
+        self.sdk.positions[self.ids['elbow_flex']] = raw(20)
+        self.sdk.positions[self.ids['shoulder_lift']] = raw(12)
+        with self.assertRaises(SessionError):
+            self.sessions.update(OWNER, self.sid, 'move', {'joint': 'shoulder_lift', 'delta': -1})
+
     def test_slider_target_and_feedback_are_distinct(self):
         self.arm()
         self.sessions.update(OWNER, self.sid, 'move', {'joint': 'elbow_flex', 'target': 20})
