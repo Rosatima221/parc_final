@@ -15,6 +15,7 @@ except ImportError:
     safe_zone = None  # Arming refuses without it.
 
 UNITS_PER_DEGREE = 4095 / 360
+STEP_RUN_AHEAD = round(6 * UNITS_PER_DEGREE)  # a step may build on the last target up to this far from the joint
 JOINT_LIMITS = {
     'shoulder_pan': (-90, 90), 'shoulder_lift': (-30, 0),
     'elbow_flex': (0, 40), 'wrist_flex': (-30, 0),
@@ -302,7 +303,14 @@ class LabMotion:
             measured = {name: self.checked(robot.servo.ReadPos(other), name, True) for name, other in ids.items()}
             pos = measured[joint]
             if target_degrees is None:
-                target = pos + round(delta * UNITS_PER_DEGREE)
+                # A joint that sags short of its target would otherwise get the same target again on every press.
+                # Build on the last target when it lies ahead of the joint in the pressed direction, at most
+                # STEP_RUN_AHEAD from where the joint is.
+                base = pos
+                last = self.targets.get(joint)
+                if last is not None and (last - pos) * delta > 0:
+                    base = max(pos - STEP_RUN_AHEAD, min(pos + STEP_RUN_AHEAD, last))
+                target = base + round(delta * UNITS_PER_DEGREE)
             else:
                 minimum, maximum = JOINT_LIMITS[joint]
                 if not minimum <= target_degrees <= maximum:

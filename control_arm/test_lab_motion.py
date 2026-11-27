@@ -220,6 +220,31 @@ class MotionTests(unittest.TestCase):
         self.move('shoulder_pan', 5)
         self.assertEqual(self.sdk.writes[-1], (1, 2105, 100, 10))
 
+    def test_steps_build_on_the_last_target_when_the_joint_does_not_follow(self):
+        self.arm()
+        for expected in (2048 + 11, 2048 + 22, 2048 + 33):
+            self.now += 0.6
+            self.move('shoulder_pan', 1)
+            self.assertEqual(self.sdk.writes[-1][1], expected)
+            self.sdk.positions[1] = 2048  # the joint sags back and stays put
+
+    def test_steps_run_ahead_of_the_joint_by_at_most_six_degrees(self):
+        self.arm()
+        for _ in range(12):
+            self.now += 0.6
+            self.move('shoulder_pan', 5)
+            self.sdk.positions[1] = 2048
+        self.assertEqual(self.sdk.writes[-1][1], 2048 + 68 + 57)
+
+    def test_a_step_the_other_way_starts_from_where_the_joint_is(self):
+        self.arm()
+        self.now += 0.6
+        self.move('shoulder_pan', 5)
+        self.sdk.positions[1] = 2048
+        self.now += 0.6
+        self.move('shoulder_pan', -1)
+        self.assertEqual(self.sdk.writes[-1][1], 2048 - 11)
+
     def test_slider_target_and_feedback_are_distinct(self):
         self.arm()
         self.sessions.update(OWNER, self.sid, 'move', {'joint': 'elbow_flex', 'target': 20})
