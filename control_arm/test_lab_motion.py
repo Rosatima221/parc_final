@@ -144,7 +144,7 @@ class MotionTests(unittest.TestCase):
     def test_finite_step_and_direction_with_rate_limit(self):
         self.arm()
         self.move()
-        self.assertEqual(self.sdk.writes[-1], (1, 2059, 100, 10))
+        self.assertEqual(self.sdk.writes[-1], (1, 2059, 200, 10))
         with self.assertRaises(SessionError):
             self.move()
         self.assertEqual(len(self.sdk.writes), 1)
@@ -218,7 +218,7 @@ class MotionTests(unittest.TestCase):
     def test_five_degree_steps(self):
         self.arm()
         self.move('shoulder_pan', 5)
-        self.assertEqual(self.sdk.writes[-1], (1, 2105, 100, 10))
+        self.assertEqual(self.sdk.writes[-1], (1, 2105, 200, 10))
 
     def test_steps_build_on_the_last_target_when_the_joint_does_not_follow(self):
         self.arm()
@@ -248,7 +248,7 @@ class MotionTests(unittest.TestCase):
     def test_slider_target_and_feedback_are_distinct(self):
         self.arm()
         self.sessions.update(OWNER, self.sid, 'move', {'joint': 'elbow_flex', 'target': 20})
-        self.assertEqual(self.sdk.writes[-1], (3, 2276, 100, 10))
+        self.assertEqual(self.sdk.writes[-1], (3, 2276, 200, 10))
         status = self.motion.status()
         self.assertEqual(status['positionsDegrees']['elbow_flex'], 0)
         self.assertEqual(status['targetsDegrees']['elbow_flex'], 20)
@@ -391,7 +391,7 @@ class MotionTests(unittest.TestCase):
             self.assertEqual(self.sdk.positions[self.ids[name]], raw(degrees), name)
 
     def test_start_pose_is_the_upper_arm_up_forearm_forward_shape(self):
-        self.assertEqual(lab_motion.START_POSE, {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 13,
+        self.assertEqual(lab_motion.START_POSE, {'shoulder_pan': 0, 'shoulder_lift': -7, 'elbow_flex': 4,
                                                  'wrist_flex': -3, 'wrist_roll': 0, 'gripper': 0})
         for name, (low, high) in lab_motion.JOINT_LIMITS.items():
             self.assertTrue(low <= lab_motion.START_POSE[name] <= high, name)

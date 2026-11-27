@@ -33,7 +33,7 @@ JOINT_LIMITS = {
 # (elbow 26 keeps it level). Lift and elbow move together. Under gravity the servos (default gains P=16, I=0, D=32,
 # as LeRobot sets for the SO-101 follower) settle about 5 degrees short: shoulder -25, elbow 18, wrist +1 (2026-11-26).
 # The wrist target is -3 so it settles inside its approved range (-30..0) instead of just above it.
-START_POSE = {'shoulder_pan': 0, 'shoulder_lift': -30, 'elbow_flex': 13, 'wrist_flex': -3, 'wrist_roll': 0, 'gripper': 0}
+START_POSE = {'shoulder_pan': 0, 'shoulder_lift': -7, 'elbow_flex': 4, 'wrist_flex': -3, 'wrist_roll': 0, 'gripper': 0}
 # From the folded rest: lift the wrist, then raise the shoulder and unfold the elbow together, then the rest.
 # Unfolding the elbow first stretches the arm out backwards: on 2026-11-24 it reached the wall behind the arm
 # (about 6.6 cm behind the base centre in the model). Together, the arm never reaches further back than it does
@@ -47,7 +47,8 @@ REAR_LIMIT = -0.05
 FOLDED_REST = {'shoulder_lift': (-125, -80), 'elbow_flex': (88, 115), 'wrist_flex': (40, 100)}  # degrees
 ON_TARGET = 4  # degrees from a start angle that count as that stage being done
 START_STEP_DEGREES = 3
-START_SPEED, START_ACC = 100, 10
+START_SPEED, START_ACC = 250, 10
+MOVE_SPEED, MOVE_ACC = 200, 10  # slider and step moves
 ARRIVED_WITHIN = round(3 * UNITS_PER_DEGREE)
 ARRIVE_SECONDS = 8  # a step that hasn't been reached by then means the arm is blocked
 # The servos push in proportion to how far they are from their target, so a joint lifting a load settles a few
@@ -327,7 +328,7 @@ class LabMotion:
                 raise SessionError(reason, 400)
             self.last_move = self.clock()
             with self.permission():
-                result = robot.servo.WritePosEx(sid, target, 100, 10)
+                result = robot.servo.WritePosEx(sid, target, MOVE_SPEED, MOVE_ACC)
             if result != (0, 0):
                 self.fault = 'Servo command failed; switch off the servo power and check the robot'
                 raise SessionError(self.fault, 503)
