@@ -403,6 +403,18 @@ class MotionTests(unittest.TestCase):
         self.assertIn('could not be sent home', self.motion.fault)
         self.assertTrue(all(value == 1 for value in self.sdk.torque.values()))
 
+    def test_a_joint_just_past_the_end_of_its_range_can_still_be_sent_home(self):
+        self.armed_at_start_pose()
+        # The shoulder slider at 0 can read 1.8 degrees past it, and pan was turned a little.
+        self.sdk.positions[self.ids['shoulder_lift']] = raw(1.8)
+        self.sdk.positions[self.ids['shoulder_pan']] = raw(8.1)
+        self.sessions.update(ADMIN, self.sid, 'release')
+        self.wait_for_home()
+        self.assertIsNone(self.motion.fault)
+        for name, degrees in lab_motion.HOME_POSE.items():
+            self.assertEqual(self.sdk.positions[self.ids[name]], raw(degrees), name)
+        self.assertTrue(all(value == 0 for value in self.sdk.torque.values()))
+
     def test_the_torque_stays_on_when_the_arm_stalls_on_the_way_home(self):
         self.armed_at_start_pose()
         self.sdk.WritePosEx = lambda sid, target, speed, acc: (0, 0)  # accepted, but the arm never moves

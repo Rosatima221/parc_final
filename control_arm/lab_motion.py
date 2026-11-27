@@ -49,6 +49,9 @@ FOLDED_REST = {'shoulder_lift': (-125, -80), 'elbow_flex': (88, 115), 'wrist_fle
 # wrist 78.0, roll 0, gripper 0.4. Home is that pose, with pan, roll and gripper at 0. The route is the start route
 # backwards: pan, roll and gripper first, then shoulder and elbow together, then the wrist.
 HOME_POSE = {'shoulder_pan': 0, 'shoulder_lift': -110, 'elbow_flex': 97, 'wrist_flex': 78, 'wrist_roll': 0, 'gripper': 0}
+# A joint driven to the end of its slider range can read a few degrees beyond it (the shoulder read 1.8 degrees past 0
+# on 2026-11-27, with gravity pulling the arm forward). That is still a normal pose to send home from.
+HOME_MARGIN = 6  # degrees
 HOME_STAGES = (('shoulder_pan', 'wrist_roll', 'gripper'), ('shoulder_lift', 'elbow_flex'), ('wrist_flex',))
 ON_TARGET = 4  # degrees from a start angle that count as that stage being done
 START_STEP_DEGREES = 3
@@ -593,7 +596,7 @@ class LabMotion:
         """Waypoints (raw positions) from the measured pose back to HOME_POSE: pan, roll and gripper, then the shoulder
         and elbow together, then the wrist. This is the start route in reverse."""
         initial = {name: self.degrees(raw) for name, raw in measured.items()}
-        inside = all(low <= initial[name] <= high for name, (low, high) in JOINT_LIMITS.items())
+        inside = all(low - HOME_MARGIN <= initial[name] <= high + HOME_MARGIN for name, (low, high) in JOINT_LIMITS.items())
         if not inside and not on_start_route(initial):
             angles = ', '.join(f'{name}={value:.1f}°' for name, value in initial.items())
             raise SessionError('The arm is outside the approved ranges and not on the start route, so it will not '
