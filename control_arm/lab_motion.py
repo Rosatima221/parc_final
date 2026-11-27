@@ -141,6 +141,7 @@ class LabMotion:
         self.starting = False
         self.motors_enabled = False
         self.start_state = {'running': False, 'done': False, 'step': 0, 'steps': 0}
+        self.release_after = False  # a home move at the end of a session, which lets go of the torque at rest
         self.route = ('start pose', 'Move to start pose')  # what the running or last route is called in messages
         self.start_fault = None  # a stopped start pose whose hold worked, which doesn't block local control
         self.health, self.health_at = {}, float('-inf')
@@ -351,12 +352,19 @@ class LabMotion:
             with self.permission():
                 failures = []
                 for name, sid in self.joint_ids().items():
-                    try:
-                        ok = robot.servo.WritePosEx(sid, positions[name], 100, 10) == (0, 0)
-                    except Exception:
-                        ok = False
+                    # One missed packet shouldn't leave the arm unheld: try each joint a few times, and say why.
+                    why = ''
+                    for attempt in range(3):
+                        try:
+                            result = robot.servo.WritePosEx(sid, positions[name], 100, 10)
+                            ok, why = result == (0, 0), f'servo replied {result}'
+                        except Exception as error:
+                            ok, why = False, f'{type(error).__name__}: {error}'
+                        if ok:
+                            break
+                        time.sleep(0.05)
                     if not ok:
-                        failures.append(name)
+                        failures.append(f'{name} ({why})')
                 if failures:
                     raise SessionError('Hold command failed: ' + ', '.join(failures), 503)
             self.positions = positions
@@ -365,6 +373,7 @@ class LabMotion:
     def stop(self):
         was_active = self.armed or self.starting
         self.armed = False  # Latch closed even if feedback or holding fails.
+        self.release_after = False
         self.abort.set()
         if not was_active:
             return
@@ -512,6 +521,59 @@ class LabMotion:
         plan = self.plan_start(measured)
         self._launch(robot, measured, plan, 'start')
 
+    def finish(self):
+        """The session is over: fold the arm home and let go of its torque. Anything that goes wrong leaves the arm
+        holding where it is, with the reason in the fault. STOP doesn't come here: it holds."""
+        if self.starting or not (self.armed or self.start_state.get('done')):
+            return self.stop()
+        try:
+            robot = self.connected()
+            self._wait_stationary(robot)
+            measured = self.read_positions(robot)
+            if self.at_home(measured):
+                self.stop()
+                self._release_torque(robot)
+                return
+            plan = self.plan_home(measured)
+            self.release_after = True
+            self._launch(robot, measured, plan, 'home')
+        except Exception as error:
+            self.stop()
+            if not self.fault:
+                self.fault = self.start_fault = ('The arm could not be sent home, so it is holding where it is: '
+                                                 + getattr(error, 'message', str(error)))
+
+    def at_home(self, measured):
+        return all(abs(measured[name] - (2048 + HOME_POSE[name] * UNITS_PER_DEGREE)) <= STAGE_END_WITHIN
+                   for name in HOME_POSE)
+
+    def _wait_stationary(self, robot, seconds=2.0):
+        """Give a slider move that is still finishing a moment to stop before a home move starts."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            with robot._lock:
+                if all(self.checked(robot.servo.ReadMoving(sid), name) == 0 for name, sid in self.joint_ids().items()):
+                    return
+            time.sleep(0.1)
+
+    def _release_torque(self, robot):
+        """Turn motor torque off once the arm rests at home, so it can be moved by hand."""
+        measured = self.read_positions(robot)
+        if not self.at_home(measured):
+            raise SessionError('The arm is not at its home position, so its torque stays on')
+        failed = []
+        with robot._lock, self.permission():
+            for name, sid in self.joint_ids().items():
+                try:
+                    if robot.servo.write1ByteTxRx(sid, 40, 0) != (0, 0):
+                        failed.append(name)
+                except Exception:
+                    failed.append(name)
+        if failed:
+            raise SessionError('Could not release the torque of ' + ', '.join(failed) + '; switch off the servo power')
+        self.motors_enabled = False
+        self.armed = False
+
     def home_pose(self):
         """Fold the arm back to its rest pose along the start route in reverse. Works from armed controls too."""
         if self.starting:
@@ -569,6 +631,7 @@ class LabMotion:
         threading.Thread(target=self._run_start, args=(plan, self.abort), daemon=True).start()
 
     def _fail_start(self, message):
+        self.release_after = False
         self.fault = message
         self.starting = False
         self.start_state['running'] = False
@@ -690,6 +753,13 @@ class LabMotion:
                     self.targets = dict(self.positions)
                     self.starting = False
                     self.start_state.update(running=False, done=True)
+                    if self.release_after:
+                        self.release_after = False
+                        try:
+                            self._release_torque(self.connected())
+                        except Exception as error:
+                            self.fault = self.start_fault = ('The arm is home but its torque was not released: '
+                                                             + getattr(error, 'message', str(error)))
         except Exception as error:
             with self.lock:
                 if not abort.is_set():

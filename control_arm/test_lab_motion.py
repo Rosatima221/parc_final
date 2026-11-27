@@ -333,9 +333,94 @@ class MotionTests(unittest.TestCase):
         self.sessions.update(ADMIN, self.sid, 'stop')
         self.assertFalse(self.motion.armed)
         self.assertIsNotNone(self.motion.fault)
-        self.assertEqual(len(self.sdk.writes), 6)
+        self.assertEqual(len(self.sdk.writes), 18)  # three tries for each of the six joints
+        self.assertIn('servo replied', self.motion.fault)
         with self.assertRaises(SessionError):
             self.sessions.update(ADMIN, None, 'local')
+
+    def test_hold_tries_again_when_one_write_fails(self):
+        self.arm()
+        real, failed = self.sdk.WritePosEx, set()
+
+        def flaky(sid, target, speed, acc):
+            if sid not in failed:
+                failed.add(sid)
+                return -2, 0  # a missed packet
+            return real(sid, target, speed, acc)
+        self.sdk.WritePosEx = flaky
+        self.sessions.update(ADMIN, self.sid, 'stop')
+        self.assertIsNone(self.motion.fault)
+
+    def wait_for_home(self):
+        deadline = lab_motion.time.monotonic() + 5
+        while self.motion.starting and lab_motion.time.monotonic() < deadline:
+            lab_motion.time.sleep(0.01)
+
+    def armed_at_start_pose(self):
+        self.fold()
+        self.start()
+        self.arm()
+
+    def test_ending_the_session_sends_the_arm_home_and_releases_the_torque(self):
+        self.armed_at_start_pose()
+        self.sessions.update(ADMIN, self.sid, 'release')
+        self.wait_for_home()
+        self.assertIsNone(self.sessions.lease)
+        self.assertIsNone(self.motion.fault)
+        for name, degrees in lab_motion.HOME_POSE.items():
+            self.assertEqual(self.sdk.positions[self.ids[name]], raw(degrees), name)
+        self.assertTrue(all(value == 0 for value in self.sdk.torque.values()))
+        self.assertFalse(self.motion.motors_enabled)
+        self.assertFalse(self.motion.armed)
+
+    def test_the_session_expiring_also_sends_the_arm_home(self):
+        self.armed_at_start_pose()
+        self.now += 10 * 60 * 60
+        self.sessions.snapshot()
+        self.wait_for_home()
+        self.assertTrue(all(value == 0 for value in self.sdk.torque.values()))
+        self.assertEqual(self.sdk.positions[self.ids['wrist_flex']], raw(lab_motion.HOME_POSE['wrist_flex']))
+
+    def test_stop_holds_the_arm_where_it_is_and_keeps_the_torque(self):
+        self.armed_at_start_pose()
+        before = dict(self.sdk.positions)
+        self.sessions.update(ADMIN, self.sid, 'stop')
+        self.assertEqual(self.sdk.positions, before)
+        self.assertTrue(all(value == 1 for value in self.sdk.torque.values()))
+        self.assertEqual(self.sessions.last_end_reason, 'stopped')
+
+    def test_ending_a_session_that_never_armed_just_holds(self):
+        self.sdk.writes.clear()
+        self.sessions.update(ADMIN, self.sid, 'release')
+        self.assertTrue(all(value == 1 for value in self.sdk.torque.values()))
+        self.assertEqual(self.sdk.torque_writes, [])
+
+    def test_the_torque_stays_on_when_the_arm_cannot_be_sent_home(self):
+        self.armed_at_start_pose()
+        self.sdk.positions[self.ids['shoulder_lift']] = raw(-60)  # outside the ranges and off the start route
+        self.sdk.positions[self.ids['elbow_flex']] = raw(-20)
+        self.sessions.update(ADMIN, self.sid, 'release')
+        self.assertIn('could not be sent home', self.motion.fault)
+        self.assertTrue(all(value == 1 for value in self.sdk.torque.values()))
+
+    def test_the_torque_stays_on_when_the_arm_stalls_on_the_way_home(self):
+        self.armed_at_start_pose()
+        self.sdk.WritePosEx = lambda sid, target, speed, acc: (0, 0)  # accepted, but the arm never moves
+        original = lab_motion.ARRIVE_SECONDS
+        lab_motion.ARRIVE_SECONDS = 0.2
+        try:
+            self.sessions.update(ADMIN, self.sid, 'release')
+            self.wait_for_home()
+        finally:
+            lab_motion.ARRIVE_SECONDS = original
+        self.assertIn('home position', self.motion.fault)
+        self.assertTrue(all(value == 1 for value in self.sdk.torque.values()))
+
+    def test_a_new_session_waits_while_the_arm_is_going_home(self):
+        self.motion.starting = True
+        with self.assertRaises(SessionError):
+            self.sessions.assign(ADMIN, OWNER, 1)
+        self.motion.starting = False
 
     def test_legacy_sdk_commands_blocked_during_assignment(self):
         with self.assertRaises(SessionError):

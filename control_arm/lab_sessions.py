@@ -46,9 +46,13 @@ class LabSessions:
             if self.motion:
                 self.motion.hold()
 
+    # STOP holds the arm where it is. Every other way a session ends sends the arm home and lets go of its torque.
     def _end(self, reason):
         if self.motion:
-            self.motion.stop()
+            if reason == 'stopped':
+                self.motion.stop()
+            else:
+                self.motion.finish()
         self.lease = None
         self.heartbeat_at = None
         self.disconnected = False
@@ -72,6 +76,8 @@ class LabSessions:
                 raise SessionError('Administrator required', 403)
             if self.lease:
                 raise SessionError('An exclusive session already exists')
+            if self.motion and getattr(self.motion, 'starting', False):
+                raise SessionError('The arm is still moving home. Wait a moment, then start the session.')
             if type(minutes) is not int or not 1 <= minutes <= 60:
                 raise SessionError('Duration must be 1–60 minutes', 400)
             if not isinstance(owner, dict) or not isinstance(owner.get('id'), str) or not owner['id'] or not isinstance(owner.get('name'), str):
