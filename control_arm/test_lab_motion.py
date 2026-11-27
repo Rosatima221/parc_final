@@ -438,6 +438,71 @@ class MotionTests(unittest.TestCase):
         self.arm()
         self.assertTrue(self.sessions.snapshot()['controlEnabled'])
 
+    def home(self):
+        self.sessions.update(ADMIN, self.sid, 'home', {'workspaceClear': True})
+        deadline = lab_motion.time.monotonic() + 5
+        while self.motion.start_state['running'] and lab_motion.time.monotonic() < deadline:
+            lab_motion.time.sleep(0.01)
+
+    def test_home_folds_the_arm_back_along_the_start_route_in_reverse(self):
+        self.fold()
+        self.start()
+        self.arm()
+        self.sdk.writes.clear()
+        self.home()
+        self.assertTrue(self.motion.start_state['done'], self.motion.fault)
+        self.assertEqual(self.motion.start_state['kind'], 'home')
+        self.assertFalse(self.motion.armed)
+        for name, degrees in lab_motion.HOME_POSE.items():
+            self.assertEqual(self.sdk.positions[self.ids[name]], raw(degrees), name)
+        # Stages: pan, roll and gripper first, then shoulder lift and elbow together, then the wrist on its own.
+        order = []
+        for sid, *_ in self.sdk.writes:
+            if not order or order[-1] != sid:
+                order.append(sid)
+        sids = self.ids
+        stage_of = {sids['shoulder_pan']: 0, sids['wrist_roll']: 0, sids['gripper']: 0,
+                    sids['shoulder_lift']: 1, sids['elbow_flex']: 1, sids['wrist_flex']: 2}
+        stages = [stage_of[sid] for sid in order]
+        self.assertEqual(stages, sorted(stages))
+        self.assertEqual(stages[-1], 2)
+        # The start pose can be requested again from home.
+        self.start()
+        self.assertTrue(self.motion.start_state['done'], self.motion.fault)
+        self.assertAtStartPose()
+
+    def test_home_refuses_when_the_arm_is_already_home(self):
+        self.fold(shoulder_pan=0, wrist_roll=0, gripper=0)
+        for name, degrees in lab_motion.HOME_POSE.items():
+            self.sdk.positions[self.ids[name]] = raw(degrees)
+        with self.assertRaises(SessionError):
+            self.home()
+        self.assertEqual(self.sdk.writes, [])
+
+    def test_home_needs_admin_and_confirmation(self):
+        self.fold()
+        self.start()
+        self.sdk.writes.clear()
+        for actor, data in [(OWNER, {'workspaceClear': True}), (ADMIN, {})]:
+            with self.assertRaises(SessionError):
+                self.sessions.update(actor, self.sid, 'home', data)
+        self.assertEqual(self.sdk.writes, [])
+
+    def test_home_that_the_arm_does_not_follow_stops_and_names_the_home_button(self):
+        self.fold()
+        self.start()
+        self.sdk.writes.clear()
+        self.sdk.WritePosEx = lambda sid, target, speed, acc: (0, 0)  # accepted, but the arm never moves
+        original = lab_motion.ARRIVE_SECONDS
+        lab_motion.ARRIVE_SECONDS = 0.2
+        try:
+            self.home()
+        finally:
+            lab_motion.ARRIVE_SECONDS = original
+        self.assertFalse(self.motion.start_state['done'])
+        self.assertIn('home position', self.motion.fault)
+        self.assertIn('Send arm home', self.motion.fault)
+
     def test_start_pose_needs_admin_and_confirmation(self):
         self.fold()
         for actor, data in [(OWNER, {'workspaceClear': True}), (ADMIN, {})]:

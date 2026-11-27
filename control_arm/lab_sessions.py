@@ -120,18 +120,20 @@ class LabSessions:
                     raise
                 except Exception as error:
                     raise SessionError('Cannot read servo configuration; check the robot connection', 503) from error
-            elif action in ('connect', 'start', 'enable_motors'):
+            elif action in ('connect', 'start', 'home', 'enable_motors'):
                 if actor.get('role') != 'admin':
                     raise SessionError('Administrator required', 403)
                 if not self.motion:
                     raise SessionError('Movement unavailable', 423)
-                if action in ('start', 'enable_motors') and (not data or data.get('workspaceClear') is not True):
+                if action in ('start', 'home', 'enable_motors') and (not data or data.get('workspaceClear') is not True):
                     raise SessionError('Confirm the workspace is clear and supervised', 400)
                 try:
                     if action == 'connect':
                         self.motion.connect()
                     elif action == 'enable_motors':
                         self.motion.enable_motors()
+                    elif action == 'home':
+                        self.motion.home_pose()
                     else:
                         self.motion.start_pose()
                 except SessionError:

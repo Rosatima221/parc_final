@@ -45,6 +45,11 @@ UNFOLDED_STAGES = (('wrist_flex',), ('shoulder_lift',), ('elbow_flex',), ('shoul
 # unless it is already further back, in which case it may only come forward.
 REAR_LIMIT = -0.05
 FOLDED_REST = {'shoulder_lift': (-125, -80), 'elbow_flex': (88, 115), 'wrist_flex': (40, 100)}  # degrees
+# The folded rest pose read on the real arm with the torque off, 2026-11-27: pan -4.7, lift -110.3, elbow 96.6,
+# wrist 78.0, roll 0, gripper 0.4. Home is that pose, with pan, roll and gripper at 0. The route is the start route
+# backwards: pan, roll and gripper first, then shoulder and elbow together, then the wrist.
+HOME_POSE = {'shoulder_pan': 0, 'shoulder_lift': -110, 'elbow_flex': 97, 'wrist_flex': 78, 'wrist_roll': 0, 'gripper': 0}
+HOME_STAGES = (('shoulder_pan', 'wrist_roll', 'gripper'), ('shoulder_lift', 'elbow_flex'), ('wrist_flex',))
 ON_TARGET = 4  # degrees from a start angle that count as that stage being done
 START_STEP_DEGREES = 3
 START_SPEED, START_ACC = 250, 10
@@ -136,6 +141,7 @@ class LabMotion:
         self.starting = False
         self.motors_enabled = False
         self.start_state = {'running': False, 'done': False, 'step': 0, 'steps': 0}
+        self.route = ('start pose', 'Move to start pose')  # what the running or last route is called in messages
         self.start_fault = None  # a stopped start pose whose hold worked, which doesn't block local control
         self.health, self.health_at = {}, float('-inf')
 
@@ -504,6 +510,45 @@ class LabMotion:
                              for name in START_POSE):
             raise SessionError('The arm is already at the start pose. Arm the controls.')
         plan = self.plan_start(measured)
+        self._launch(robot, measured, plan, 'start')
+
+    def home_pose(self):
+        """Fold the arm back to its rest pose along the start route in reverse. Works from armed controls too."""
+        if self.starting:
+            raise SessionError('The arm is already moving; stop it first')
+        if self.busy():
+            raise SessionError('Stop tracking, calibration, motion modes, teleoperation and simulation first')
+        if self.zone is None:
+            raise SessionError('The safe zone is not installed, so remote controls stay locked', 503)
+        robot = self.connected()
+        measured = self.read_positions(robot)
+        if all(abs(measured[name] - (2048 + HOME_POSE[name] * UNITS_PER_DEGREE)) <= STAGE_END_WITHIN for name in HOME_POSE):
+            raise SessionError('The arm is already at its home position.')
+        plan = self.plan_home(measured)
+        self._launch(robot, measured, plan, 'home')
+
+    def plan_home(self, measured):
+        """Waypoints (raw positions) from the measured pose back to HOME_POSE: pan, roll and gripper, then the shoulder
+        and elbow together, then the wrist. This is the start route in reverse."""
+        initial = {name: self.degrees(raw) for name, raw in measured.items()}
+        inside = all(low <= initial[name] <= high for name, (low, high) in JOINT_LIMITS.items())
+        if not inside and not on_start_route(initial):
+            angles = ', '.join(f'{name}={value:.1f}°' for name, value in initial.items())
+            raise SessionError('The arm is outside the approved ranges and not on the start route, so it will not '
+                               'be sent home automatically. Measured: ' + angles, 400)
+        current = dict(measured)
+        plan = []
+        for stage in HOME_STAGES:
+            goal = {name: round(2048 + HOME_POSE[name] * UNITS_PER_DEGREE) for name in stage}
+            steps = max(1, math.ceil(max(abs(goal[name] - current[name]) for name in stage)
+                                     / UNITS_PER_DEGREE / START_STEP_DEGREES))
+            for step in range(1, steps + 1):
+                plan.append({name: round(current[name] + (goal[name] - current[name]) * step / steps) for name in stage})
+            current.update(goal)
+        self.check_route_clear(measured, plan)
+        return plan
+
+    def _launch(self, robot, measured, plan, kind):
         with robot._lock:
             for name, sid in self.joint_ids().items():
                 if (self.checked(robot.servo.read1ByteTxRx(sid, 33), name) != 0 or
@@ -516,9 +561,11 @@ class LabMotion:
                     raise SessionError('Start pose path exceeds servo hardware limits: ' + name)
         self.fault = None
         self.managed = True
+        self.armed = False  # a home move runs with the sliders off
         self.starting = True
         self.abort = threading.Event()
-        self.start_state = {'running': True, 'done': False, 'step': 0, 'steps': len(plan)}
+        self.route = ('home position', 'Send arm home') if kind == 'home' else ('start pose', 'Move to start pose')
+        self.start_state = {'running': True, 'done': False, 'step': 0, 'steps': len(plan), 'kind': kind}
         threading.Thread(target=self._run_start, args=(plan, self.abort), daemon=True).start()
 
     def _fail_start(self, message):
@@ -610,7 +657,7 @@ class LabMotion:
                     if abort.is_set():
                         return
                     if not self._write_waypoint(waypoint):
-                        self._fail_start('Servo command failed during the move to the start pose; '
+                        self._fail_start(f'Servo command failed during the move to the {self.route[0]}; '
                                          'switch off the servo power and check the robot')
                         return
                 stage_end = index + 1 == len(plan) or set(plan[index + 1]) != set(waypoint)
@@ -631,8 +678,8 @@ class LabMotion:
                                     for name, raw in waypoint.items() if abs(positions[name] - raw) > within)
                                 note = self.stall_note(self.connected(), [
                                     name for name, raw in waypoint.items() if abs(positions[name] - raw) > within])
-                                self._fail_start(f'The arm stopped following the move to the start pose ({behind}) and is '
-                                                 'holding. Check that nothing is in the way, then press Move to start pose '
+                                self._fail_start(f'The arm stopped following the move to the {self.route[0]} ({behind}) and is '
+                                                 f'holding. Check that nothing is in the way, then press {self.route[1]} '
                                                  'again to continue from here.' + note)
                         return
                     time.sleep(0.15)
@@ -646,7 +693,7 @@ class LabMotion:
         except Exception as error:
             with self.lock:
                 if not abort.is_set():
-                    self._fail_start('Moving to the start pose failed: ' + str(error))
+                    self._fail_start(f'Moving to the {self.route[0]} failed: ' + str(error))
 
     def return_local(self):
         self.stop()
