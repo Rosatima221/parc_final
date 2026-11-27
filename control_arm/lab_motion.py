@@ -18,8 +18,8 @@ UNITS_PER_DEGREE = 4095 / 360
 STEP_RUN_AHEAD = round(6 * UNITS_PER_DEGREE)  # a step may build on the last target up to this far from the joint
 JOINT_LIMITS = {
     'shoulder_pan': (-90, 90), 'shoulder_lift': (-30, 0),
-    'elbow_flex': (0, 40), 'wrist_flex': (-30, 0),
-    'wrist_roll': (-20, 20), 'gripper': (0, 60),
+    'elbow_flex': (-20, 50), 'wrist_flex': (-60, 20),
+    'wrist_roll': (-90, 90), 'gripper': (0, 60),
 }
 
 

@@ -162,8 +162,8 @@ class MotionTests(unittest.TestCase):
         self.arm()
         self.assertEqual(JOINT_LIMITS, {
             'shoulder_pan': (-90, 90), 'shoulder_lift': (-30, 0),
-            'elbow_flex': (0, 40), 'wrist_flex': (-30, 0),
-            'wrist_roll': (-20, 20), 'gripper': (0, 60)})
+            'elbow_flex': (-20, 50), 'wrist_flex': (-60, 20),
+            'wrist_roll': (-90, 90), 'gripper': (0, 60)})
         for name, (low, high) in JOINT_LIMITS.items():
             lo, hi = self.motion.bounds[name]
             self.assertEqual(lo, math.ceil(2048 + low * UNITS_PER_DEGREE))
@@ -626,7 +626,7 @@ class MotionTests(unittest.TestCase):
         self.assertEqual(self.sdk.writes, [])
 
     def test_start_pose_refuses_when_the_arm_is_not_at_the_rest_pose(self):
-        self.fold(elbow_flex=50)
+        self.fold(elbow_flex=60)
         with self.assertRaises(SessionError) as refused:
             self.start()
         self.assertIn('upper arm', refused.exception.message)
