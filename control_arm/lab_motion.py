@@ -291,16 +291,22 @@ class LabMotion:
                 minimum, maximum = JOINT_LIMITS[name]
                 bounds[name] = [max(lo, math.ceil(2048 + minimum * UNITS_PER_DEGREE)),
                                 min(hi, math.floor(2048 + maximum * UNITS_PER_DEGREE))]
-                if not bounds[name][0] <= pos <= bounds[name][1]:
+                # A joint at its end stop reads a degree or two past it (the closed gripper reads about -0.3°).
+                # Within the same margin the sliders use, count that as the end of the range rather than locking
+                # arming. Anything further out still needs local Play.
+                if not bounds[name][0] - RANGE_MARGIN_UNITS <= pos <= bounds[name][1] + RANGE_MARGIN_UNITS:
                     raise SessionError(f'{name}: place the joint within {minimum}° to {maximum}° using local Play before arming')
                 positions[name] = pos
         if self.zone is None:
             raise SessionError('The safe zone is not installed, so remote controls stay locked', 503)
-        reason = self.zone.check_pose({name: self.degrees(raw) for name, raw in positions.items()})
+        # Check the safe zone at the end of the range, and start from there, so a joint reading just past its
+        # stop does not refuse arming. The measured reading is kept for the status.
+        within = {name: min(max(raw, bounds[name][0]), bounds[name][1]) for name, raw in positions.items()}
+        reason = self.zone.check_pose({name: self.degrees(raw) for name, raw in within.items()})
         if reason:
             raise SessionError('Move the arm into the safe zone using local Play before arming. ' + reason)
         self.bounds, self.positions = bounds, positions
-        self.targets = dict(positions)
+        self.targets = dict(within)
         self.armed = self.managed = True
         self.motors_enabled = True
         self.fault = None

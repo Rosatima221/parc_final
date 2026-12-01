@@ -51,8 +51,10 @@ class FakeZone:
     def __init__(self, pose=None, move=None):
         self.pose_reason, self.move_reason = pose, move
         self.moves = []
+        self.poses = []
 
     def check_pose(self, pose):
+        self.poses.append(dict(pose))
         return self.pose_reason
 
     def check_move(self, start, target):
@@ -176,8 +178,9 @@ class MotionTests(unittest.TestCase):
                     self.move(name, delta)
         self.assertEqual(self.sdk.writes, [])
 
-    def test_starting_outside_approved_range_does_not_move(self):
-        self.sdk.positions[self.ids['shoulder_lift']] = 2060
+    def test_starting_far_outside_approved_range_does_not_move(self):
+        # A degree or two past the stop is allowed (see the range margin); seven degrees is not.
+        self.sdk.positions[self.ids['shoulder_lift']] = raw(7)
         with self.assertRaises(SessionError):
             self.arm()
         self.assertFalse(self.motion.armed)
@@ -897,6 +900,27 @@ class MotionTests(unittest.TestCase):
         with self.assertRaises(SessionError) as caught:
             self.arm()
         self.assertIn('safe zone', caught.exception.message)
+        self.assertFalse(self.motion.armed)
+        self.assertEqual(self.sdk.writes, [])
+
+    def test_arming_accepts_a_joint_reading_just_past_its_end_stop(self):
+        # The closed gripper reads about -0.3°, a little past the approved 0°. It must still arm.
+        zone = FakeZone()
+        self.motion.zone = zone
+        self.sdk.positions[self.ids['gripper']] = raw(-0.26)
+        self.arm()
+        self.assertTrue(self.motion.armed)
+        self.assertEqual(self.motion.positions['gripper'], raw(-0.26))
+        self.assertEqual(self.motion.targets['gripper'], raw(0))
+        self.assertAlmostEqual(zone.poses[0]['gripper'], 0, delta=0.1)
+        self.assertEqual(self.sdk.writes, [])
+
+    def test_arming_still_refuses_a_joint_far_past_its_range(self):
+        self.motion.zone = FakeZone()
+        self.sdk.positions[self.ids['gripper']] = raw(-8)
+        with self.assertRaises(SessionError) as caught:
+            self.arm()
+        self.assertIn('gripper', caught.exception.message)
         self.assertFalse(self.motion.armed)
         self.assertEqual(self.sdk.writes, [])
 
