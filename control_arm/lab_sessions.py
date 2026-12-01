@@ -46,9 +46,13 @@ class LabSessions:
             if self.motion:
                 self.motion.hold()
 
+    # STOP holds the arm where it is. Every other way a session ends sends the arm home and lets go of its torque.
     def _end(self, reason):
         if self.motion:
-            self.motion.stop()
+            if reason == 'stopped':
+                self.motion.stop()
+            else:
+                self.motion.finish()
         self.lease = None
         self.heartbeat_at = None
         self.disconnected = False
@@ -72,6 +76,8 @@ class LabSessions:
                 raise SessionError('Administrator required', 403)
             if self.lease:
                 raise SessionError('An exclusive session already exists')
+            if self.motion and getattr(self.motion, 'starting', False):
+                raise SessionError('The arm is still moving home. Wait a moment, then start the session.')
             if type(minutes) is not int or not 1 <= minutes <= 60:
                 raise SessionError('Duration must be 1–60 minutes', 400)
             if not isinstance(owner, dict) or not isinstance(owner.get('id'), str) or not owner['id'] or not isinstance(owner.get('name'), str):
@@ -120,24 +126,35 @@ class LabSessions:
                     raise
                 except Exception as error:
                     raise SessionError('Cannot read servo configuration; check the robot connection', 503) from error
-            elif action in ('connect', 'start'):
+            elif action in ('connect', 'start', 'home', 'enable_motors'):
                 if actor.get('role') != 'admin':
                     raise SessionError('Administrator required', 403)
                 if not self.motion:
                     raise SessionError('Movement unavailable', 423)
-                if action == 'start' and (not data or data.get('workspaceClear') is not True):
+                if action in ('start', 'home', 'enable_motors') and (not data or data.get('workspaceClear') is not True):
                     raise SessionError('Confirm the workspace is clear and supervised', 400)
                 try:
-                    self.motion.connect() if action == 'connect' else self.motion.start_pose()
+                    if action == 'connect':
+                        self.motion.connect()
+                    elif action == 'enable_motors':
+                        self.motion.enable_motors()
+                    elif action == 'home':
+                        self.motion.home_pose()
+                    else:
+                        self.motion.start_pose()
                 except SessionError:
                     raise
                 except Exception as error:
                     raise SessionError('Cannot reach the arm; check the robot connection', 503) from error
-            elif action == 'move':
+            elif action in ('move', 'code'):
                 if not owner or self.heartbeat_at is None:
                     raise SessionError('Only the joined learner can move the robot', 403)
                 if not self.motion:
                     raise SessionError('Movement unavailable', 423)
+                if action == 'code':
+                    from lab_code import joint_command
+                    joint, target = joint_command((data or {}).get('code'))
+                    data = {'joint': joint, 'target': target}
                 try:
                     self.motion.move((data or {}).get('joint'), (data or {}).get('delta'), (data or {}).get('target'))
                 except SessionError as error:
